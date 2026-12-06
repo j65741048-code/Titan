@@ -9,7 +9,7 @@ env:
   APK_NAME: RDR2-Mobile-Version      # <- custom APK file name (no spaces)
 
 # Everything the game needs (code, gradle, manifest, icon, model prep) is written by this file.
-# You only have to upload your Morgan .glb into the repo (anywhere), optionally an icon.png.
+# No model upload needed any more: the player, horse, wagon and train are all built in code. Optionally add an icon.png.
 
 jobs:
   build:
@@ -200,51 +200,53 @@ jobs:
           import com.badlogic.gdx.graphics.g2d.BitmapFont;
           import com.badlogic.gdx.graphics.g2d.GlyphLayout;
           import com.badlogic.gdx.graphics.g2d.SpriteBatch;
+          import com.badlogic.gdx.graphics.g2d.TextureRegion;
           import com.badlogic.gdx.graphics.g3d.Material;
           import com.badlogic.gdx.graphics.g3d.Model;
           import com.badlogic.gdx.graphics.g3d.ModelInstance;
+          import com.badlogic.gdx.graphics.g3d.decals.CameraGroupStrategy;
+          import com.badlogic.gdx.graphics.g3d.decals.Decal;
+          import com.badlogic.gdx.graphics.g3d.decals.DecalBatch;
           import com.badlogic.gdx.graphics.g3d.model.Node;
           import com.badlogic.gdx.graphics.g3d.utils.MeshPartBuilder;
           import com.badlogic.gdx.graphics.g3d.utils.ModelBuilder;
           import com.badlogic.gdx.graphics.glutils.ShapeRenderer;
           import com.badlogic.gdx.math.MathUtils;
           import com.badlogic.gdx.math.Matrix4;
-          import com.badlogic.gdx.math.Quaternion;
           import com.badlogic.gdx.math.Vector3;
-          import com.badlogic.gdx.utils.Array;
-          import com.badlogic.gdx.utils.ObjectMap;
           import com.badlogic.gdx.utils.ScreenUtils;
 
-          import net.mgsx.gltf.loaders.glb.GLBLoader;
           import net.mgsx.gltf.scene3d.attributes.PBRColorAttribute;
           import net.mgsx.gltf.scene3d.attributes.PBRFloatAttribute;
           import net.mgsx.gltf.scene3d.attributes.PBRTextureAttribute;
           import net.mgsx.gltf.scene3d.lights.DirectionalLightEx;
           import net.mgsx.gltf.scene3d.scene.Scene;
-          import net.mgsx.gltf.scene3d.scene.SceneAsset;
           import net.mgsx.gltf.scene3d.scene.SceneManager;
 
           import java.util.ArrayList;
           import java.util.Random;
 
-          /** Third-person movement test: run / sprint / jump / wall-climb / mantle, procedural bone animation. */
+          /** Frontier sandbox: blocky animated cowboy, steam train on a real track network with junctions, horse + wagon. No teleporting. */
           public class MoveGame extends ApplicationAdapter {
-              // ---- tuning ----
-              static final float MODEL_HEIGHT_UNITS = 3.72f;          // height of the GLB in its own units
-              static final float S = 1.8f / MODEL_HEIGHT_UNITS;       // scale to ~1.8 m
               static final float R = 0.32f, H = 1.75f, STEP = 0.45f, GRAV = -19f, JUMP_V = 6.4f;
               static final float WALK = 2.0f, RUN = 4.6f, SPRINT = 7.5f, CLIMB_SPEED = 1.9f, MAX_CLIMB = 20f;
               static final int MAX_BONES = 40;
               static final float LIGHT = 4.0f, FILL = 1.6f, AMBIENT = 0.0f;
+              static final float DEG = MathUtils.degreesToRadians, RAD = MathUtils.radiansToDegrees;
 
-              enum St { GROUND, AIR, CLIMB, MANTLE, DRIVE }
+              enum St { GROUND, AIR, CLIMB, MANTLE, DRIVE, RIDE, CART }
 
-              SceneManager sm; PerspectiveCamera cam; SceneAsset asset; Scene player; Model envModel; Texture grass;
+              SceneManager sm; PerspectiveCamera cam; Model envModel; Texture grass, puffTex; TextureRegion puffRegion;
               SpriteBatch batch; ShapeRenderer shape; BitmapFont font; GlyphLayout layout = new GlyphLayout();
+              DecalBatch db;
               final ArrayList<float[]> boxes = new ArrayList<float[]>();
+              final ArrayList<Model> owned = new ArrayList<Model>();
+              final Random prng = new Random(11);
+              final Matrix4 m4 = new Matrix4();
+              int pid;
 
               // ---- train ----
-              static final float TR = 56f, Y0 = 0.8f, GAP = 1.2f;          // track radius, floor height, gap between cars
+              static final float Y0 = 0.8f, GAP = 1.2f;
               static final int M_PAINT = 0, M_WOOD = 1, M_IRON = 2, M_BRASS = 3, M_RED = 4, M_GRAY = 5, M_COAL = 6, M_SEAT = 7, M_ROOF = 8, M_GREEN = 9, M_BLUE = 10, M_BROWN = 11;
               static final int NB = 6;
 
@@ -259,44 +261,59 @@ jobs:
               }
               final ArrayList<Car> cars = new ArrayList<Car>();
               Car loco, caboose, frame, insideCar;
-              Model guardModel; Scene guardScene; ModelInstance guardInst; float guardWarnT;
+              Person player, engP, guardP;
+              float guardWarnT;
               ArrayList<float[]> cb = boxes;                                 // collision set currently in use (world or one car)
-              Material[] tm; Model trackModel, engModel; Scene engScene; ModelInstance engInst;
-              float trainS = TR * MathUtils.PI / 2f, trainV = 7f, trainTarget = 7f;
-              boolean hijacked, engThrown, engLanded, useQ, teleQ;
-              int tele = -1;
+              Material[] tm; Model trackModel;
+              float trainS, trainV, trainTarget, lev;
+              boolean hijacked, engThrown, engLanded, useQ;
               final Vector3 engPos = new Vector3(), engVel = new Vector3();
               float engYaw, engT, leanX, leanZ, swayK, localYaw, camD = 5.2f, camP = 18f, msgT;
               String msgText = "";
-              final Vector3 av1 = new Vector3(), av2 = new Vector3();
 
-              // player state
+              // ---- railway network: straight / arc pieces, junctions pick one of two next pieces ----
+              static class Piece { boolean arc; float x0, z0, h0, len, rad, sg; Piece[] nx; int sel; }
+              final ArrayList<Piece> pieces = new ArrayList<Piece>(), mainOrder = new ArrayList<Piece>(), tails = new ArrayList<Piece>(), junctions = new ArrayList<Piece>(), hist = new ArrayList<Piece>();
+              final ArrayList<float[]> trackPts = new ArrayList<float[]>();
+              final ArrayList<ModelInstance> lamps = new ArrayList<ModelInstance>();
+              Piece headP; float headS, jDist;
+              final float[] ev = new float[3];
+              static final float LR = 40f, LA = 0.555f, LMID = 40f;   // passing-loop: curve radius, curve angle (rad), straight middle
+
+              // ---- player state ----
               St st = St.AIR;
-              final Vector3 pos = new Vector3(0, 0.5f, -2f), vel = new Vector3(), camTarget = new Vector3(), tmp = new Vector3();
+              final Vector3 pos = new Vector3(), vel = new Vector3(), camTarget = new Vector3(), tmp = new Vector3();
               float yaw, hSpeed, camYaw, camPitch = 18f, camDist = 5.2f, t, phase, climbPhase, landT, mantleT, wallTime, climbCool, coyote;
               float[] wall, hit; int wallAxis, hitAxis; float wallSign, hitSign;
               float mx0, my0, mz0, mx1, my1, mz1;
               boolean onGround, sprint, climbHeld, jumpQ;
 
-              // input
-              int joyPtr = -1, camPtr = -1; float joyCx, joyCy, jx, jy, lastX, lastY;
+              // ---- input ----
+              int joyPtr = -1, camPtr = -1, levPtr = -1; float joyCx, joyCy, jx, jy, lastX, lastY, lvX, lvY0, lvY1;
               final int[] btnPtr = {-1, -1, -1, -1, -1, -1};
-              final float[][] btn = new float[6][3]; // cx, cy, r : 0 jump, 1 climb, 2 sprint, 3 reset, 4 use/hijack, 5 train
-              final String[] btnLabel = {"JUMP", "CLIMB", "SPRINT", "RST", "USE", "TRAIN"};
+              final float[][] btn = new float[6][3]; // 0 jump, 1 climb, 2 sprint, 3 MAIN route, 4 use, 5 BRANCH route
+              final String[] btnLabel = {"JUMP", "CLIMB", "SPRINT", "MAIN", "USE", "BRANCH"};
 
-              // animation
-              static final int THL = 0, THR = 1, KNL = 2, KNR = 3, ARL = 4, ARR = 5, ELL = 6, ELR = 7, DROP = 8, LEAN = 9, TWIST = 10, BOB = 11, INW = 12, NP = 13;
+              // ---- horse + wagon ----
+              static final float WB = 2.4f, TONG = 2.4f, HITCH = 1.15f, SEAT_Y = 1.3f;
+              static final int U_NONE = 0, U_CAB = 1, U_RIDE = 2, U_CART = 3, U_HITCH = 4, U_OFF = 5;
+              ModelInstance horseI, wagonI; Node[] hn = new Node[11]; Node wagFa, wRL, wRR, wFL, wFR;
+              final float[] hoP = new float[2], frP = new float[2], reP = new float[2];
+              float hh, hspd, hph, hbob, hamp, rth, fph, rollR, rollF, wbob;
+              boolean hitched = true;
+              Material wdWood, wdIron;
+
+              // ---- steam ----
+              static class Puff { Decal d; float vx, vy, vz, age, life, s0, s1, a0, buoy; boolean on; }
+              final Puff[] puffs = new Puff[260]; int puffI;
+              float chuffAcc, sideAcc, ventT;
+
+              // ---- people ----
+              static class Person { Model model; ModelInstance inst; Scene scene; Node hips, spine, head, aL, fL, aR, fR, tL, cL, tR, cR; }
+              static final int THL = 0, THR = 1, KNL = 2, KNR = 3, ARL = 4, ARR = 5, ELL = 6, ELR = 7, LEAN = 8, TWIST = 9, BOB = 10, SPR = 11, LGS = 12, NP = 13;
               final float[] P = new float[NP], Tg = new float[NP];
-              final ObjectMap<String, Quaternion> byName = new ObjectMap<String, Quaternion>();
-              final ObjectMap<Node, Quaternion> deltaByNode = new ObjectMap<Node, Quaternion>();
-              final ObjectMap<Node, Quaternion> restRot = new ObjectMap<Node, Quaternion>();
-              final Quaternion[] gs = new Quaternion[160];
-              final Quaternion tq = new Quaternion();
-              final Matrix4 m4 = new Matrix4();
-              String status = "";
 
               @Override public void create() {
-                  for (int i = 0; i < gs.length; i++) gs[i] = new Quaternion();
                   batch = new SpriteBatch(); shape = new ShapeRenderer(); font = new BitmapFont();
                   sm = new SceneManager(MAX_BONES);
                   cam = new PerspectiveCamera(65f, Gdx.graphics.getWidth(), Gdx.graphics.getHeight());
@@ -309,26 +326,38 @@ jobs:
                   fill.direction.set(0.6f, -0.35f, 0.5f).nor(); fill.color.set(0.8f, 0.85f, 1f, 1f); fill.intensity = FILL;
                   sm.environment.add(fill);
                   sm.setAmbientLight(AMBIENT);
+                  db = new DecalBatch(400, new CameraGroupStrategy(cam));
+                  makePuffTex();
 
+                  buildNetwork();
                   buildWorld();
                   buildTrain();
-                  loadPlayer();
+                  buildAnimals();
+                  player = buildPerson(new Color(0.2f, 0.25f, 0.4f, 1f), new Color(0.55f, 0.18f, 0.15f, 1f), new Color(0.25f, 0.17f, 0.1f, 1f));
+                  sm.addScene(player.scene);
+                  pos.set(80f, 0.5f, -60f); camTarget.set(pos.x, pos.y + 1.4f, pos.z);
                   resize(Gdx.graphics.getWidth(), Gdx.graphics.getHeight());
                   Gdx.input.setInputProcessor(new InputAdapter() {
                       @Override public boolean touchDown(int x, int y, int p, int b) {
-                          float fy = Gdx.graphics.getHeight() - y; int hb = btnAt(x, fy);
+                          float sh = Gdx.graphics.getHeight(), fy = sh - y; int hb = btnAt(x, fy);
                           if (hb >= 0) {
                               btnPtr[hb] = p;
-                              if (hb == 0) jumpQ = true; else if (hb == 1) climbHeld = true; else if (hb == 2) sprint = !sprint; else if (hb == 3) resetPlayer(); else if (hb == 4) useQ = true; else teleQ = true;
+                              if (hb == 0) jumpQ = true; else if (hb == 1) climbHeld = true; else if (hb == 2) sprint = !sprint;
+                              else if (hb == 3) setRoute(0); else if (hb == 4) useQ = true; else setRoute(1);
                               return true;
                           }
-                          float jdx = x - joyCx, jdy = fy - joyCy, jr = Gdx.graphics.getHeight() * 0.14f * 1.7f;
-                          if (joyPtr < 0 && jdx * jdx + jdy * jdy <= jr * jr) { joyPtr = p; touchDragged(x, y, p); return true; }
+                          if (st == St.DRIVE) {
+                              if (levPtr < 0 && Math.abs(x - lvX) < 0.16f * sh && fy > lvY0 - 0.1f * sh && fy < lvY1 + 0.1f * sh) { levPtr = p; touchDragged(x, y, p); return true; }
+                          } else {
+                              float jdx = x - joyCx, jdy = fy - joyCy, jr = sh * 0.14f * 1.7f;
+                              if (joyPtr < 0 && jdx * jdx + jdy * jdy <= jr * jr) { joyPtr = p; touchDragged(x, y, p); return true; }
+                          }
                           if (camPtr < 0) { camPtr = p; lastX = x; lastY = y; }
                           return true;
                       }
                       @Override public boolean touchUp(int x, int y, int p, int b) {
                           if (p == joyPtr) { joyPtr = -1; jx = jy = 0; }
+                          if (p == levPtr) levPtr = -1;
                           if (p == camPtr) camPtr = -1;
                           if (p == btnPtr[1]) climbHeld = false;
                           for (int i = 0; i < NB; i++) if (btnPtr[i] == p) btnPtr[i] = -1;
@@ -342,6 +371,8 @@ jobs:
                               if (l > 1f) { dx /= l; dy /= l; l = 1f; }
                               if (l < 0.12f) { dx = 0; dy = 0; }
                               jx = dx; jy = dy;
+                          } else if (p == levPtr) {
+                              lev = MathUtils.clamp((Gdx.graphics.getHeight() - y - lvY0) / (lvY1 - lvY0), 0f, 1f);
                           } else if (p == camPtr) {
                               camYaw -= (x - lastX) * 0.25f;
                               camPitch = MathUtils.clamp(camPitch + (y - lastY) * 0.2f, -5f, 75f);
@@ -352,31 +383,157 @@ jobs:
                   });
               }
 
-              // ------------------------------------------------------------------ world
-              void addBox(float cx, float y0, float cz, float w, float h, float d) {
-                  boxes.add(new float[]{cx - w / 2, y0, cz - d / 2, cx + w / 2, y0 + h, cz + d / 2});
-              }
-
+              // ------------------------------------------------------------------ small helpers
+              float rf(float a) { return (prng.nextFloat() - 0.5f) * 2f * a; }
+              void say(String s) { msgText = s; msgT = 3.5f; }
               Material mat(Color c, float rough) {
                   return new Material(PBRColorAttribute.createBaseColorFactor(c), PBRFloatAttribute.createMetallic(0f), PBRFloatAttribute.createRoughness(rough));
               }
+              void addBox(float cx, float y0, float cz, float w, float h, float d) {
+                  boxes.add(new float[]{cx - w / 2, y0, cz - d / 2, cx + w / 2, y0 + h, cz + d / 2});
+              }
+              /** one mesh part holding several boxes: v = {cx, cy, cz, w, h, d, ...} */
+              void bxs(ModelBuilder mb, Material m, float... v) {
+                  MeshPartBuilder pb = mb.part("p" + (pid++), GL20.GL_TRIANGLES, Usage.Position | Usage.Normal, m);
+                  for (int i = 0; i + 5 < v.length; i += 6) { pb.setVertexTransform(m4.setToTranslation(v[i], v[i + 1], v[i + 2])); pb.box(v[i + 3], v[i + 4], v[i + 5]); }
+                  pb.setVertexTransform(null);
+              }
+              Node nd(ModelBuilder mb, String id, Node parent, float x, float y, float z, ArrayList<Node[]> links) {
+                  Node n = mb.node(); n.id = id; n.translation.set(x, y, z); links.add(new Node[]{n, parent}); return n;
+              }
+              void relink(Model m, ArrayList<Node[]> links) {
+                  for (Node[] l : links) if (l[1] != null) { m.nodes.removeValue(l[0], true); l[1].addChild(l[0]); }
+              }
+              boolean nearTrack(float x, float z, float r) {
+                  for (float[] p : trackPts) { float dx = p[0] - x, dz = p[1] - z; if (dx * dx + dz * dz < r * r) return true; }
+                  return false;
+              }
 
+              // ------------------------------------------------------------------ railway network
+              Piece str(float[] tt, float len) {
+                  Piece p = new Piece(); p.x0 = tt[0]; p.z0 = tt[1]; p.h0 = tt[2]; p.len = len;
+                  tt[0] += MathUtils.sin(tt[2]) * len; tt[1] += MathUtils.cos(tt[2]) * len; pieces.add(p); return p;
+              }
+              Piece arcP(float[] tt, float r, float ang) {
+                  Piece p = new Piece(); p.arc = true; p.x0 = tt[0]; p.z0 = tt[1]; p.h0 = tt[2]; p.rad = r; p.sg = Math.signum(ang); p.len = r * Math.abs(ang);
+                  float h1 = tt[2] + ang;
+                  tt[0] += p.sg * r * (MathUtils.cos(tt[2]) - MathUtils.cos(h1)); tt[1] += p.sg * r * (MathUtils.sin(h1) - MathUtils.sin(tt[2])); tt[2] = h1;
+                  pieces.add(p); return p;
+              }
+              void eval(Piece p, float s, float[] o) {
+                  if (!p.arc) { o[0] = p.x0 + MathUtils.sin(p.h0) * s; o[1] = p.z0 + MathUtils.cos(p.h0) * s; o[2] = p.h0; }
+                  else {
+                      float h = p.h0 + p.sg * s / p.rad;
+                      o[0] = p.x0 + p.sg * p.rad * (MathUtils.cos(p.h0) - MathUtils.cos(h)); o[1] = p.z0 + p.sg * p.rad * (MathUtils.sin(h) - MathUtils.sin(p.h0)); o[2] = h;
+                  }
+              }
+              void addMain(Piece p) { for (Piece q : tails) q.nx = new Piece[]{p}; tails.clear(); tails.add(p); mainOrder.add(p); }
+
+              /** a passing loop: a points (junction) at the end of the lead piece; the branch leaves, runs parallel, and rejoins the mainline */
+              void passing(float[] tt, float pre) {
+                  Piece lead = str(tt, pre); addMain(lead);
+                  float[] b = tt.clone();
+                  float D = 4f * LR * MathUtils.sin(LA) + LMID;
+                  Piece m = str(tt, D); mainOrder.add(m);
+                  Piece b1 = arcP(b, LR, LA), b2 = arcP(b, LR, -LA), b3 = str(b, LMID), b4 = arcP(b, LR, -LA), b5 = arcP(b, LR, LA);
+                  b1.nx = new Piece[]{b2}; b2.nx = new Piece[]{b3}; b3.nx = new Piece[]{b4}; b4.nx = new Piece[]{b5};
+                  lead.nx = new Piece[]{m, b1}; lead.sel = 0;
+                  tails.clear(); tails.add(m); tails.add(b5); junctions.add(lead);
+              }
+
+              void buildNetwork() {
+                  float[] tt = {-100f, -50f, MathUtils.PI / 2f};                  // south straight, heading east
+                  float D = 4f * LR * MathUtils.sin(LA) + LMID;
+                  passing(tt, 45f);
+                  addMain(str(tt, 200f - 45f - D));                               // piece index 2: the station end
+                  addMain(arcP(tt, 50f, -MathUtils.PI));
+                  passing(tt, 40f);
+                  addMain(str(tt, 200f - 40f - D));
+                  addMain(arcP(tt, 50f, -MathUtils.PI));
+                  for (Piece q : tails) q.nx = new Piece[]{mainOrder.get(0)};
+                  for (Piece p : pieces) for (float s = 0f; s < p.len; s += 6f) { eval(p, s, ev); trackPts.add(new float[]{ev[0], ev[1]}); }
+              }
+
+              void advanceHead(float ds) {
+                  headS += ds;
+                  while (headS >= headP.len) {
+                      headS -= headP.len;
+                      Piece n = headP.nx[headP.nx.length == 2 ? headP.sel : 0];
+                      headP = n; hist.add(n); if (hist.size() > 24) hist.remove(0);
+                  }
+              }
+              void locate(float back, float[] o) {
+                  int i = hist.size() - 1; Piece p = hist.get(i); float s = headS - back;
+                  while (s < 0f && i > 0) { i--; p = hist.get(i); s += p.len; }
+                  eval(p, MathUtils.clamp(s, 0f, p.len), o);
+              }
+              Piece nextJunction() {
+                  Piece p = headP; float d = headP.len - headS;
+                  for (int i = 0; i < 12; i++) {
+                      if (p.nx.length == 2) { jDist = d; return p; }
+                      p = p.nx[0]; d += p.len;
+                  }
+                  return null;
+              }
+              void setRoute(int i) {
+                  if (st != St.DRIVE) return;
+                  Piece j = nextJunction();
+                  if (j == null) return;
+                  if (jDist < 8f) { say("Too late - the points are locked"); return; }
+                  j.sel = i; say(i == 0 ? "Junction set: MAINLINE" : "Junction set: BRANCH LINE");
+              }
+
+              void buildTrack() {
+                  Material bed = mat(new Color(0.36f, 0.33f, 0.3f, 1f), 1f), wood = mat(new Color(0.3f, 0.2f, 0.12f, 1f), 1f), steel = mat(new Color(0.6f, 0.6f, 0.65f, 1f), 0.4f);
+                  ModelBuilder mb = new ModelBuilder(); mb.begin();
+                  for (int part = 0; part < 3; part++) {
+                      MeshPartBuilder pb = mb.part("trk" + part, GL20.GL_TRIANGLES, Usage.Position | Usage.Normal, part == 0 ? bed : part == 1 ? wood : steel);
+                      for (Piece p : pieces) {
+                          int n = Math.max(1, Math.round(p.len / 2f)); float sl = p.len / n;
+                          for (int k = 0; k < n; k++) {
+                              eval(p, (k + 0.5f) * sl, ev); float yd = ev[2] * RAD;
+                              if (part == 0) { pb.setVertexTransform(m4.setToTranslation(ev[0], 0.06f, ev[1]).rotate(Vector3.Y, yd)); pb.box(4.4f, 0.12f, sl + 0.06f); }
+                              else if (part == 1) { pb.setVertexTransform(m4.setToTranslation(ev[0], 0.17f, ev[1]).rotate(Vector3.Y, yd)); pb.box(3.0f, 0.1f, 0.32f); }
+                              else for (int s = -1; s <= 1; s += 2) { pb.setVertexTransform(m4.setToTranslation(ev[0], 0.27f, ev[1]).rotate(Vector3.Y, yd).translate(s * 0.97f, 0f, 0f)); pb.box(0.12f, 0.12f, sl + 0.08f); }
+                          }
+                      }
+                      pb.setVertexTransform(null);
+                  }
+                  trackModel = mb.end(); sm.addScene(new Scene(new ModelInstance(trackModel)));
+                  // switch stands with a lamp: green = mainline, amber = branch
+                  Material iron = mat(new Color(0.08f, 0.08f, 0.09f, 1f), 0.7f);
+                  for (Piece j : junctions) {
+                      eval(j, j.len, ev); float h = ev[2];
+                      float px = ev[0] - MathUtils.cos(h) * 3.2f + MathUtils.sin(h) * 1.5f, pz = ev[1] + MathUtils.sin(h) * 3.2f + MathUtils.cos(h) * 1.5f;
+                      ModelBuilder sb = new ModelBuilder(); sb.begin(); sb.node();
+                      bxs(sb, iron, 0, 0.15f, 0, 0.5f, 0.3f, 0.5f, 0, 0.8f, 0, 0.12f, 1.2f, 0.12f, 0, 1.25f, 0.15f, 0.08f, 0.08f, 0.5f);
+                      Model sMod = sb.end(); owned.add(sMod);
+                      ModelInstance si = new ModelInstance(sMod); si.transform.setToTranslation(px, 0f, pz).rotate(Vector3.Y, h * RAD); sm.addScene(new Scene(si));
+                      ModelBuilder lb = new ModelBuilder(); lb.begin(); lb.node();
+                      bxs(lb, mat(Color.GREEN, 0.5f), 0, 1.55f, 0, 0.3f, 0.3f, 0.3f);
+                      Model lMod = lb.end(); owned.add(lMod);
+                      ModelInstance li = new ModelInstance(lMod); li.transform.setToTranslation(px, 0f, pz).rotate(Vector3.Y, h * RAD); sm.addScene(new Scene(li)); lamps.add(li);
+                  }
+              }
+
+              // ------------------------------------------------------------------ world
               void buildWorld() {
-                  // hand-placed test course (spawn is at 0,0 facing +Z)
+                  // hand-placed test course in the middle of the oval
                   float[] hurdle = {0.3f, 0.6f, 0.9f, 1.1f};
-                  for (int i = 0; i < 4; i++) addBox(-6, 0, 8 + i * 4, 4, hurdle[i], 1);       // jump hurdles
-                  for (int i = 0; i < 10; i++) addBox(8, 0, 8 + i * 2.4f, 4, 0.4f * (i + 1), 2.4f); // staircase
+                  for (int i = 0; i < 4; i++) addBox(-6, 0, 8 + i * 4, 4, hurdle[i], 1);
+                  for (int i = 0; i < 10; i++) addBox(8, 0, 8 + i * 2.4f, 4, 0.4f * (i + 1), 2.4f);
                   float[] wallH = {3, 6, 10, 18};
-                  for (int i = 0; i < 4; i++) addBox(-14 + i * 9, 0, 40, 6, wallH[i], 2);        // climb walls
-                  addBox(0, 3, -14, 5, 0.6f, 5); addBox(10, 6, -14, 5, 0.6f, 5); addBox(20, 9, -14, 5, 0.6f, 5); // floating ledges
-                  addBox(-24, 0, 14, 8, 7, 8);                                                    // big block
-                  // random parts
+                  for (int i = 0; i < 4; i++) addBox(-14 + i * 9, 0, 30, 6, wallH[i], 2);
+                  addBox(0, 3, -14, 5, 0.6f, 5); addBox(10, 6, -14, 5, 0.6f, 5); addBox(20, 9, -14, 5, 0.6f, 5);
+                  addBox(-24, 0, 14, 8, 7, 8);
+                  // scattered parts, kept clear of the railway and the horse yard
                   Random rnd = new Random(7);
-                  for (int i = 0; i < 70; i++) {
-                      float ang = rnd.nextFloat() * MathUtils.PI2, dist = 25 + rnd.nextFloat() * 150;
+                  for (int i = 0; i < 90; i++) {
+                      float cx = (rnd.nextFloat() - 0.5f) * 440f, cz = (rnd.nextFloat() - 0.5f) * 300f;
                       float w = 1.5f + rnd.nextFloat() * 9, d = 1.5f + rnd.nextFloat() * 9;
                       float h = rnd.nextFloat() < 0.35f ? 0.3f + rnd.nextFloat() * 1.2f : 1.5f + rnd.nextFloat() * 10;
-                      if (dist < 46f || dist > 68f) addBox(MathUtils.cos(ang) * dist, 0, MathUtils.sin(ang) * dist, w, h, d);
+                      if (nearTrack(cx, cz, 18f) || Math.abs(cx - 68f) < 24f && Math.abs(cz + 68f) < 24f) continue;
+                      addBox(cx, 0, cz, w, h, d);
                   }
                   // grass texture
                   Pixmap pm = new Pixmap(256, 256, Pixmap.Format.RGBA8888);
@@ -414,7 +571,6 @@ jobs:
                   sm.addScene(new Scene(new ModelInstance(envModel)));
               }
 
-              // ------------------------------------------------------------------ train
               void bx(Car c, int m, boolean solid, boolean roof, float xa, float ya, float za, float xb, float yb, float zb) {
                   float x0 = Math.min(xa, xb), x1 = Math.max(xa, xb), y0 = Math.min(ya, yb), y1 = Math.max(ya, yb), z0 = Math.min(za, zb), z1 = Math.max(za, zb);
                   c.vis.add(new float[]{m, roof ? 1f : 0f, x0, y0, z0, x1, y1, z1});
@@ -523,8 +679,7 @@ jobs:
                   c.roofZ0 = -5.2f; c.roofZ1 = -2.0f;
                   return c;
               }
-
-              Car buildFlatbed() {
+              Car buildFlatbed(int v) {
                   Car c = new Car(); c.len = 8f; float h = 4f;
                   bx(c, M_WOOD, true, false, -1.4f, 0.55f, -h, 1.4f, Y0, h);
                   bx(c, M_IRON, false, false, -0.5f, 0.3f, -h + 0.3f, 0.5f, 0.55f, h - 0.3f);
@@ -532,10 +687,28 @@ jobs:
                   mir(c, M_IRON, true, false, 1.3f, Y0, -h, 1.4f, Y0 + 0.4f, h);                       // low side rail (step over it)
                   for (int k = 0; k < 5; k++) mir(c, M_IRON, false, false, 1.3f, Y0, -h + 0.2f + k * 1.9f, 1.4f, Y0 + 0.9f, -h + 0.35f + k * 1.9f);
                   step(c, h, 1f); step(c, -h, -1f);
-                  bx(c, M_BROWN, true, false, -1.0f, Y0, -3.5f, 0.3f, Y0 + 1.2f, -2.0f);               // cargo
-                  bx(c, M_WOOD, true, false, -0.3f, Y0, 2.0f, 1.0f, Y0 + 0.9f, 3.4f);
-                  bx(c, M_COAL, true, false, -1.1f, Y0, 1.9f, -0.4f, Y0 + 0.6f, 3.3f);
-                  bx(c, M_GRAY, true, false, 0.7f, Y0, -3.4f, 1.2f, Y0 + 0.8f, -2.9f); bx(c, M_GRAY, true, false, 0.7f, Y0, -2.8f, 1.2f, Y0 + 0.8f, -2.3f);
+                  switch (v % 5) {
+                      case 0:   // crates
+                          bx(c, M_WOOD, true, false, -1.0f, Y0, -3.6f, -0.1f, Y0 + 1.0f, -2.6f); bx(c, M_WOOD, true, false, 0.1f, Y0, -3.6f, 1.0f, Y0 + 1.0f, -2.6f);
+                          bx(c, M_BROWN, true, false, -0.5f, Y0 + 1.0f, -3.5f, 0.4f, Y0 + 1.9f, -2.7f);
+                          bx(c, M_WOOD, true, false, -0.9f, Y0, 1.5f, 0.0f, Y0 + 0.9f, 2.5f); bx(c, M_WOOD, true, false, 0.2f, Y0, 1.8f, 1.0f, Y0 + 0.8f, 2.6f); bx(c, M_WOOD, true, false, -0.5f, Y0, 2.7f, 0.5f, Y0 + 0.7f, 3.5f);
+                          break;
+                      case 1:   // stacked logs
+                          bx(c, M_BROWN, true, false, -1.1f, Y0, -3.5f, 1.1f, Y0 + 0.45f, 3.5f); bx(c, M_WOOD, true, false, -0.9f, Y0 + 0.45f, -3.3f, 0.9f, Y0 + 0.9f, 3.3f); bx(c, M_BROWN, true, false, -0.5f, Y0 + 0.9f, -3.0f, 0.5f, Y0 + 1.3f, 3.0f);
+                          mir(c, M_IRON, false, false, 1.15f, Y0, -3.6f, 1.25f, Y0 + 1.3f, -3.5f); mir(c, M_IRON, false, false, 1.15f, Y0, 3.5f, 1.25f, Y0 + 1.3f, 3.6f);
+                          break;
+                      case 2:   // barrels
+                          for (int i = 0; i < 3; i++) for (int s = 0; s < 2; s++) bx(c, M_GRAY, true, false, -1.1f + s * 1.1f, Y0, -3.4f + i * 1.15f, -0.4f + s * 1.1f, Y0 + 0.95f, -2.75f + i * 1.15f);
+                          bx(c, M_BROWN, true, false, -0.7f, Y0 + 0.95f, -3.2f, 0.0f, Y0 + 1.8f, -2.5f); bx(c, M_BROWN, true, false, 0.4f, Y0 + 0.95f, -2.1f, 1.1f, Y0 + 1.8f, -1.4f);
+                          bx(c, M_WOOD, true, false, -0.7f, Y0, 1.6f, 0.7f, Y0 + 0.7f, 3.4f);
+                          break;
+                      case 3:   // coal / gravel load
+                          bx(c, M_COAL, true, false, -1.2f, Y0, -3.5f, 1.2f, Y0 + 0.7f, 3.5f); bx(c, M_COAL, true, false, -0.9f, Y0 + 0.7f, -2.8f, 0.9f, Y0 + 1.2f, 2.8f); bx(c, M_COAL, true, false, -0.5f, Y0 + 1.2f, -1.8f, 0.5f, Y0 + 1.5f, 1.8f);
+                          break;
+                      default:  // tarp-covered load
+                          bx(c, M_BLUE, true, false, -1.1f, Y0, -3.2f, 1.1f, Y0 + 1.1f, 3.2f); bx(c, M_PAINT, true, false, -0.9f, Y0 + 1.1f, -2.6f, 0.9f, Y0 + 1.6f, 2.6f);
+                          bx(c, M_IRON, false, false, -1.12f, Y0 + 0.5f, -3.3f, 1.12f, Y0 + 0.56f, 3.3f);
+                  }
                   return c;
               }
 
@@ -612,28 +785,6 @@ jobs:
                   }
                   return mb.end();
               }
-
-              Model buildPerson(Color pants, Color shirt, Color hat) {
-                  Material[] em = { mat(pants, 0.9f), mat(shirt, 0.9f), mat(new Color(0.85f, 0.65f, 0.5f, 1f), 0.9f), mat(hat, 0.9f) };
-                  float[][] parts = {
-                      {0, -0.12f, 0.425f, 0f, 0.2f, 0.85f, 0.24f}, {0, 0.12f, 0.425f, 0f, 0.2f, 0.85f, 0.24f}, {0, 0f, 1.2f, 0f, 0.5f, 0.7f, 0.3f},
-                      {1, -0.33f, 1.18f, 0.05f, 0.14f, 0.62f, 0.16f}, {1, 0.33f, 1.18f, 0.05f, 0.14f, 0.62f, 0.16f},
-                      {2, 0f, 1.72f, 0f, 0.3f, 0.3f, 0.3f}, {3, 0f, 1.93f, 0f, 0.36f, 0.1f, 0.36f}, {3, 0f, 1.88f, 0.17f, 0.3f, 0.04f, 0.18f} };
-                  ModelBuilder mb = new ModelBuilder(); mb.begin();
-                  for (int m = 0; m < 4; m++) {
-                      MeshPartBuilder pb = mb.part("e" + m, GL20.GL_TRIANGLES, Usage.Position | Usage.Normal, em[m]);
-                      for (float[] p : parts) if ((int) p[0] == m) { pb.setVertexTransform(m4.setToTranslation(p[1], p[2], p[3])); pb.box(p[4], p[5], p[6]); }
-                      pb.setVertexTransform(null);
-                  }
-                  return mb.end();
-              }
-              void buildEngineer() {
-                  engModel = buildPerson(new Color(0.16f, 0.2f, 0.38f, 1f), new Color(0.6f, 0.55f, 0.45f, 1f), new Color(0.1f, 0.1f, 0.12f, 1f));
-                  engInst = new ModelInstance(engModel); engScene = new Scene(engInst); sm.addScene(engScene);
-                  guardModel = buildPerson(new Color(0.1f, 0.12f, 0.25f, 1f), new Color(0.14f, 0.17f, 0.32f, 1f), new Color(0.08f, 0.1f, 0.2f, 1f));
-                  guardInst = new ModelInstance(guardModel); guardScene = new Scene(guardInst); sm.addScene(guardScene);
-              }
-
               Model buildCarModel(Car c, boolean roof) {
                   ModelBuilder mb = new ModelBuilder(); mb.begin();
                   for (int m = 0; m < tm.length; m++) {
@@ -659,25 +810,6 @@ jobs:
                   }
                   cars.add(c);
               }
-
-              void buildTrack() {
-                  Material bed = mat(new Color(0.36f, 0.33f, 0.3f, 1f), 1f), wood = mat(new Color(0.3f, 0.2f, 0.12f, 1f), 1f), steel = mat(new Color(0.6f, 0.6f, 0.65f, 1f), 0.4f);
-                  int NS = 240; float seg = TR * MathUtils.PI2 / NS;
-                  ModelBuilder mb = new ModelBuilder(); mb.begin();
-                  for (int part = 0; part < 3; part++) {
-                      MeshPartBuilder pb = mb.part("trk" + part, GL20.GL_TRIANGLES, Usage.Position | Usage.Normal, part == 0 ? bed : part == 1 ? wood : steel);
-                      for (int i = 0; i < NS; i++) {
-                          float th = i * MathUtils.PI2 / NS, yd = -th * MathUtils.radiansToDegrees;
-                          float cx = TR * MathUtils.cos(th), cz = TR * MathUtils.sin(th);
-                          if (part == 0) { pb.setVertexTransform(m4.setToTranslation(cx, 0.06f, cz).rotate(Vector3.Y, yd)); pb.box(4.4f, 0.12f, seg + 0.05f); }
-                          else if (part == 1) { pb.setVertexTransform(m4.setToTranslation(cx, 0.17f, cz).rotate(Vector3.Y, yd)); pb.box(3.0f, 0.1f, 0.32f); }
-                          else for (int s = -1; s <= 1; s += 2) { pb.setVertexTransform(m4.setToTranslation(cx, 0.27f, cz).rotate(Vector3.Y, yd).translate(s * 0.97f, 0f, 0f)); pb.box(0.12f, 0.12f, seg + 0.08f); }
-                      }
-                      pb.setVertexTransform(null);
-                  }
-                  trackModel = mb.end(); sm.addScene(new Scene(new ModelInstance(trackModel)));
-              }
-
               void buildTrain() {
                   tm = new Material[] { mat(new Color(0.5f, 0.12f, 0.1f, 1f), 0.8f), mat(new Color(0.52f, 0.36f, 0.2f, 1f), 0.9f), mat(new Color(0.07f, 0.07f, 0.08f, 1f), 0.7f),
                           mat(new Color(0.85f, 0.62f, 0.15f, 1f), 0.4f), mat(new Color(0.7f, 0.08f, 0.08f, 1f), 0.7f), mat(new Color(0.4f, 0.41f, 0.45f, 1f), 0.8f),
@@ -685,28 +817,34 @@ jobs:
                           mat(new Color(0.08f, 0.28f, 0.17f, 1f), 0.6f), mat(new Color(0.14f, 0.2f, 0.42f, 1f), 0.8f), mat(new Color(0.36f, 0.2f, 0.12f, 1f), 0.9f) };
                   buildTrack();
                   loco = buildLoco(); loco.off = 0f; finishCar(loco);
-                  Car[] rest = { buildTender(), buildCoach(M_PAINT), buildCoach(M_BLUE), buildCoach(M_PAINT), buildCoach(M_BLUE), buildFlatbed(),
-                          buildBoxcar(0), buildBoxcar(1), buildBoxcar(2), buildBoxcar(3), buildCaboose() };
+                  Car[] rest = { buildTender(), buildCoach(M_PAINT), buildCoach(M_BLUE), buildCoach(M_PAINT), buildFlatbed(0), buildFlatbed(1), buildBoxcar(0),
+                          buildFlatbed(2), buildFlatbed(3), buildBoxcar(1), buildFlatbed(4), buildCaboose() };
                   Car prev = loco;
                   for (Car c : rest) { c.off = prev.off + prev.len / 2 + GAP + c.len / 2; finishCar(c); prev = c; }
                   caboose = prev;
-                  buildEngineer();
+                  engP = buildPerson(new Color(0.16f, 0.2f, 0.38f, 1f), new Color(0.6f, 0.55f, 0.45f, 1f), new Color(0.1f, 0.1f, 0.12f, 1f)); sm.addScene(engP.scene);
+                  guardP = buildPerson(new Color(0.1f, 0.12f, 0.25f, 1f), new Color(0.14f, 0.17f, 0.32f, 1f), new Color(0.08f, 0.1f, 0.2f, 1f)); sm.addScene(guardP.scene);
+                  pose(engP, 0, 0, 3, 3, 6, 6, 14, 14, 2, 0, 0, 6, 0, 0); pose(guardP, 0, 0, 3, 3, 6, 6, 14, 14, 2, 0, 0, 6, 0, 0);
+                  // the train waits at the station on the south straight - walk over, climb aboard and take the cab
+                  int i0 = 2, n = mainOrder.size();
+                  for (int k = 5; k >= 0; k--) hist.add(mainOrder.get(((i0 - k) % n + n) % n));
+                  headP = mainOrder.get(i0); headS = 26f;
                   placeCars();
               }
 
               void placeCars() {
                   for (Car c : cars) {
-                      float th = (trainS - c.off) / TR;
-                      c.x = TR * MathUtils.cos(th); c.z = TR * MathUtils.sin(th);
-                      float tx = -MathUtils.sin(th), tz = MathUtils.cos(th);
-                      c.yaw = MathUtils.atan2(tx, tz) * MathUtils.radiansToDegrees;
-                      float a = c.yaw * MathUtils.degreesToRadians; c.cs = MathUtils.cos(a); c.sn = MathUtils.sin(a);
+                      locate(c.off, ev);
+                      c.x = ev[0]; c.z = ev[1];
+                      float tx = MathUtils.sin(ev[2]), tz = MathUtils.cos(ev[2]);
+                      c.yaw = ev[2] * RAD;
+                      c.cs = MathUtils.cos(ev[2]); c.sn = MathUtils.sin(ev[2]);
                       c.vx = trainV * tx; c.vz = trainV * tz;
                       c.inst.transform.setToTranslation(c.x, 0f, c.z).rotate(Vector3.Y, c.yaw);
                       if (c.roofInst != null) c.roofInst.transform.set(c.inst.transform);
                       if (c.wheelInst != null) {
                           c.wheelInst.transform.set(c.inst.transform);
-                          for (int i = 0; i < c.wn.length; i++) c.wn[i].rotation.setFromAxis(1f, 0f, 0f, (trainS / c.wr[i]) * MathUtils.radiansToDegrees % 360f);
+                          for (int i = 0; i < c.wn.length; i++) c.wn[i].rotation.setFromAxis(1f, 0f, 0f, (trainS / c.wr[i]) * RAD % 360f);
                           c.wheelInst.calculateTransforms();
                       }
                   }
@@ -740,16 +878,6 @@ jobs:
                   vel.x = vx * c.cs + vz * c.sn + c.vx; vel.z = -vx * c.sn + vz * c.cs + c.vz;
                   yaw += c.yaw;
               }
-              void placeOnCar(Car c, float lx, float ly, float lz) {
-                  lw(c, lx, ly, lz, tmp); pos.set(tmp.x, ly + 0.05f, tmp.z);
-                  vel.set(c.vx, 0f, c.vz); yaw = c.yaw; camYaw = c.yaw; st = St.AIR; onGround = false; wall = null;
-                  camTarget.set(pos.x, pos.y + 1.4f, pos.z);
-              }
-              void teleport() {
-                  int[] ids = {0, 1, 2, 6, 7, 11};
-                  tele = (tele + 1) % ids.length;
-                  placeOnCar(cars.get(ids[tele]), 0f, Y0, ids[tele] == 0 ? -4.0f : ids[tele] == 1 ? 2.2f : 0f);
-              }
               void eject() {   // push the player out of train geometry that moved into them
                   for (float[] b : cb) if (ov(b)) {
                       if (b[4] - pos.y <= STEP) { pos.y = b[4]; continue; }
@@ -760,38 +888,76 @@ jobs:
               }
 
               boolean cabTest(float lx, float lz, float y) { return Math.abs(lx) < 1.5f && lz < -2.3f && lz > -5.3f && y < Y0 + 0.6f && y > Y0 - 0.5f; }
-              void say(String s) { msgText = s; msgT = 3.5f; }
 
+              // ------------------------------------------------------------------ interaction (cab / horse / wagon)
+              boolean nearCab() {
+                  float wx = pos.x - loco.x, wz = pos.z - loco.z;
+                  return cabTest(wx * loco.cs - wz * loco.sn, wx * loco.sn + wz * loco.cs, pos.y);
+              }
+              float seatX() { return reP[0] + MathUtils.sinDeg(rth) * 1.65f; }
+              float seatZ() { return reP[1] + MathUtils.cosDeg(rth) * 1.65f; }
+              float dist2(float ax, float az, float bx, float bz) { return (float) Math.sqrt((ax - bx) * (ax - bx) + (az - bz) * (az - bz)); }
+
+              int useTarget() {
+                  if (st == St.DRIVE || st == St.RIDE || st == St.CART) return U_OFF;
+                  if (nearCab()) return U_CAB;
+                  if (!hitched) {
+                      float tx = frP[0] + MathUtils.sinDeg(fph) * TONG, tz = frP[1] + MathUtils.cosDeg(fph) * TONG;
+                      if (dist2(pos.x, pos.z, tx, tz) < 3.2f && dist2(hoP[0], hoP[1], tx, tz) < 5.5f) return U_HITCH;
+                  } else if (dist2(pos.x, pos.z, seatX(), seatZ()) < 2.8f) return U_CART;
+                  if (dist2(pos.x, pos.z, hoP[0], hoP[1]) < 2.6f) return U_RIDE;
+                  return U_NONE;
+              }
+              String useLabel() {
+                  switch (useTarget()) {
+                      case U_CAB: return !hijacked ? "HIJACK" : "DRIVE";
+                      case U_RIDE: return "RIDE";
+                      case U_CART: return "DRIVE";
+                      case U_HITCH: return "HITCH";
+                      case U_OFF: return st == St.DRIVE ? "EXIT" : "DISMOUNT";
+                      default: return "USE";
+                  }
+              }
               void doUse() {
-                  if (frame != loco || !cabTest(pos.x, pos.z, pos.y)) { say("Climb into the locomotive cab, then press USE"); return; }
-                  if (!hijacked) { hijackTrain(); st = St.DRIVE; }
-                  else if (st == St.DRIVE) st = St.GROUND;
-                  else if (st == St.GROUND) st = St.DRIVE;
+                  switch (useTarget()) {
+                      case U_CAB: if (!hijacked) hijackTrain(); st = St.DRIVE; break;
+                      case U_RIDE: hitched = false; st = St.RIDE; say("Riding: stick = steer / gait, back = brake, JUMP = get off"); break;
+                      case U_CART: st = St.CART; say("Wagon: stick up = go, left/right = steer, back = brake. Wide turns!"); break;
+                      case U_HITCH: hitched = true; say("Horse hitched to the wagon"); break;
+                      case U_OFF: if (st == St.DRIVE) st = St.GROUND; else dismount(); break;
+                      default: say("Walk up to the loco cab, the horse or the wagon seat, then press USE");
+                  }
+              }
+              void dismount() {
+                  if (st == St.RIDE) pos.set(hoP[0] + MathUtils.cosDeg(hh) * 1.3f, 0f, hoP[1] - MathUtils.sinDeg(hh) * 1.3f);
+                  else pos.set(seatX() + MathUtils.cosDeg(rth) * 1.5f, 0f, seatZ() - MathUtils.sinDeg(rth) * 1.5f);
+                  vel.setZero(); st = St.AIR; onGround = false; wall = null; hspd = 0f;
               }
               void hijackTrain() {
-                  hijacked = true; trainTarget = Math.max(trainTarget, 6f);
+                  hijacked = true; lev = MathUtils.clamp(trainV / 15f, 0f, 1f);
                   lw(loco, 0.85f, Y0, -3.1f, engPos);
                   float lx = 4.5f, lz = -3f;
                   engVel.set(lx * loco.cs + lz * loco.sn + loco.vx, 4.5f, -lx * loco.sn + lz * loco.cs + loco.vz);
                   engYaw = loco.yaw; engT = 0; engThrown = true; engLanded = false;
-                  say("TRAIN HIJACKED!  Joystick up/down = throttle, JUMP = step away");
+                  say("TRAIN HIJACKED!  Slide the throttle lever up to go. MAIN / BRANCH sets the next junction");
               }
 
               void advanceTrain(float dt) {
                   float prev = trainV, dv = trainTarget - trainV, lim = (dv > 0 ? 2.2f : 3.2f) * dt;
                   trainV += MathUtils.clamp(dv, -lim, lim);
-                  trainS += trainV * dt;
+                  float ds = trainV * dt; trainS += ds; advanceHead(ds);
                   placeCars();
-                  float aL = (trainV - prev) / Math.max(dt, 0.001f), latA = trainV * trainV / TR, k = 1f - (float) Math.exp(-5f * dt);
+                  float aL = (trainV - prev) / Math.max(dt, 0.001f), latA = headP.arc ? -headP.sg * trainV * trainV / headP.rad : 0f, k = 1f - (float) Math.exp(-5f * dt);
                   leanX += (-latA * 3.5f - leanX) * k; leanZ += (aL * 3.5f - leanZ) * k;
                   swayK += ((frame != null ? 1f : 0f) - swayK) * (1f - (float) Math.exp(-8f * dt));
                   if (engThrown) {
                       engT += dt;
                       if (!engLanded) { engVel.y -= 19f * dt; engPos.mulAdd(engVel, dt); if (engPos.y <= 0f && engT > 0.1f) { engPos.y = 0f; engLanded = true; } }
                       float tilt = -88f * Math.min(1f, engT / 0.7f);
-                      engInst.transform.setToTranslation(engPos).rotate(Vector3.Y, engYaw).rotate(Vector3.X, tilt);
-                  } else engInst.transform.set(loco.inst.transform).translate(0.85f, Y0, -3.1f);
-                  guardInst.transform.set(caboose.inst.transform).translate(-0.7f, Y0, 0.2f).rotate(Vector3.Y, 90f);
+                      engP.inst.transform.setToTranslation(engPos).rotate(Vector3.Y, engYaw).rotate(Vector3.X, tilt);
+                  } else engP.inst.transform.set(loco.inst.transform).translate(0.85f, Y0, -3.1f);
+                  guardP.inst.transform.set(caboose.inst.transform).translate(-0.7f, Y0, 0.2f).rotate(Vector3.Y, 90f);
+                  for (int i = 0; i < lamps.size(); i++) lamps.get(i).materials.get(0).set(PBRColorAttribute.createBaseColorFactor(junctions.get(i).sel == 0 ? Color.GREEN : Color.ORANGE));
               }
 
               void updateRoofs() {
@@ -800,55 +966,6 @@ jobs:
                       if (want != c.roofOn) { if (want) sm.addScene(c.roofScene); else sm.removeScene(c.roofScene); c.roofOn = want; }
                   }
               }
-
-              // ------------------------------------------------------------------ player model + rig
-              static String base(String id) { return id == null ? "" : id.replaceAll("_\\d+$", ""); }
-
-              void loadPlayer() {
-                  asset = new GLBLoader().load(Gdx.files.internal("player.glb"));
-                  player = new Scene(asset.scene);
-                  sm.addScene(player);
-                  String[] bones = {"SKEL Pelvis", "SKEL Spine1", "SKEL Spine3", "SKEL Spine5", "SKEL Head",
-                          "SKEL L Thigh", "SKEL L Calf", "SKEL L Foot", "SKEL R Thigh", "SKEL R Calf", "SKEL R Foot",
-                          "SKEL L UpperArm", "SKEL L Forearm", "SKEL L Hand", "SKEL R UpperArm", "SKEL R Forearm", "SKEL R Hand"};
-                  for (String b : bones) byName.put(b, new Quaternion());
-                  for (Node n : player.modelInstance.nodes) collect(n);
-                  player.modelInstance.calculateTransforms();
-                  status = "bones " + deltaByNode.size + "/" + bones.length;
-              }
-
-              void collect(Node n) {
-                  restRot.put(n, new Quaternion(n.rotation));
-                  Quaternion q = byName.get(base(n.id));
-                  if (q != null) deltaByNode.put(n, q);
-                  for (Node c : n.getChildren()) collect(c);
-              }
-
-              void D(String name, float x, float y, float z) {
-                  Quaternion q = byName.get(name); if (q == null) return;
-                  q.set(Vector3.Y, y); tq.set(Vector3.X, x); q.mul(tq); tq.set(Vector3.Z, z); q.mul(tq);
-              }
-
-              /** Upper arm: aim the arm like before, but use the shortest rotation so the mesh never twists along the bone. */
-              void armQ(String name, float sx, float swing, float drop) {
-                  Quaternion q = byName.get(name); if (q == null) return;
-                  q.set(Vector3.X, swing); tq.set(Vector3.Z, drop); q.mul(tq);
-                  av2.set(sx, 0f, 0f); q.transform(av2);
-                  av1.set(sx, 0f, 0f); q.setFromCross(av1, av2);
-              }
-
-              /** Applies model-space deltas on top of the rest pose, top-down (works regardless of bone local axes). */
-              void pose(Node n, int depth) {
-                  Quaternion rest = restRot.get(n), d = deltaByNode.get(n);
-                  if (rest == null) return;
-                  if (d != null) n.rotation.set(gs[depth]).conjugate().mul(d).mul(gs[depth]).mul(rest);
-                  else n.rotation.set(rest);
-                  gs[depth + 1].set(gs[depth]).mul(n.rotation);
-                  for (Node c : n.getChildren()) pose(c, depth + 1);
-              }
-
-              // ------------------------------------------------------------------ gameplay
-              void resetPlayer() { pos.set(0, 0.5f, -2f); vel.setZero(); st = St.AIR; yaw = 0; camYaw = 0; wall = null; sprint = false; onGround = false; }
 
               boolean ov(float[] b) {
                   return pos.x + R > b[0] && pos.x - R < b[3] && pos.z + R > b[2] && pos.z - R < b[5] && pos.y < b[4] - 0.001f && pos.y + H > b[1];
@@ -882,31 +999,261 @@ jobs:
 
               static float angDiff(float a, float b) { float d = (b - a) % 360f; if (d > 180) d -= 360; if (d < -180) d += 360; return d; }
 
+              // ------------------------------------------------------------------ people (blocky + jointed)
+              Person buildPerson(Color pants, Color shirt, Color hat) {
+                  Material mp = mat(pants, 0.9f), ms = mat(shirt, 0.9f), mk = mat(new Color(0.85f, 0.65f, 0.5f, 1f), 0.9f), mh = mat(hat, 0.9f), mb2 = mat(new Color(0.1f, 0.07f, 0.05f, 1f), 0.9f);
+                  ModelBuilder mb = new ModelBuilder(); mb.begin();
+                  ArrayList<Node[]> links = new ArrayList<Node[]>();
+                  Person p = new Person();
+                  nd(mb, "hips", null, 0, 0.85f, 0, links); bxs(mb, mp, 0, 0.08f, 0, 0.5f, 0.2f, 0.26f);
+                  nd(mb, "spine", links.get(0)[0], 0, 0.1f, 0, links); bxs(mb, ms, 0, 0.33f, 0, 0.5f, 0.62f, 0.28f);
+                  Node spine = links.get(1)[0], hips = links.get(0)[0];
+                  nd(mb, "head", spine, 0, 0.66f, 0, links); bxs(mb, mk, 0, 0.14f, 0, 0.26f, 0.28f, 0.26f, 0, 0.12f, 0.14f, 0.06f, 0.08f, 0.05f); bxs(mb, mh, 0, 0.31f, 0, 0.38f, 0.07f, 0.38f, 0, 0.37f, 0, 0.24f, 0.1f, 0.24f);
+                  for (int s = -1; s <= 1; s += 2) {
+                      String q = s < 0 ? "L" : "R";
+                      Node a = nd(mb, "a" + q, spine, s * 0.33f, 0.54f, 0, links); bxs(mb, ms, 0, -0.15f, 0, 0.14f, 0.32f, 0.16f);
+                      nd(mb, "f" + q, a, 0, -0.3f, 0, links); bxs(mb, ms, 0, -0.13f, 0, 0.13f, 0.28f, 0.14f); bxs(mb, mk, 0, -0.3f, 0, 0.12f, 0.1f, 0.12f);
+                      Node th = nd(mb, "t" + q, hips, s * 0.12f, 0, 0, links); bxs(mb, mp, 0, -0.21f, 0, 0.19f, 0.44f, 0.21f);
+                      nd(mb, "c" + q, th, 0, -0.43f, 0, links); bxs(mb, mp, 0, -0.19f, 0, 0.17f, 0.36f, 0.19f); bxs(mb, mb2, 0, -0.4f, 0.03f, 0.18f, 0.1f, 0.26f);
+                  }
+                  p.model = mb.end(); relink(p.model, links); owned.add(p.model);
+                  p.inst = new ModelInstance(p.model); p.scene = new Scene(p.inst);
+                  p.hips = p.inst.getNode("hips", true); p.spine = p.inst.getNode("spine", true); p.head = p.inst.getNode("head", true);
+                  p.aL = p.inst.getNode("aL", true); p.fL = p.inst.getNode("fL", true); p.aR = p.inst.getNode("aR", true); p.fR = p.inst.getNode("fR", true);
+                  p.tL = p.inst.getNode("tL", true); p.cL = p.inst.getNode("cL", true); p.tR = p.inst.getNode("tR", true); p.cR = p.inst.getNode("cR", true);
+                  return p;
+              }
+
+              /** angles in degrees; swing / flex are positive forward */
+              void pose(Person p, float thL, float thR, float knL, float knR, float arL, float arR, float elL, float elR, float lean, float twist, float roll, float spr, float lgs, float bob) {
+                  p.hips.translation.y = 0.85f + bob;
+                  p.hips.rotation.setEulerAngles(-twist * 0.6f, 0f, -roll * 0.3f);
+                  p.spine.rotation.setEulerAngles(twist, lean, roll);
+                  p.head.rotation.setEulerAngles(-twist * 0.3f, -lean * 0.7f, -roll * 0.5f);
+                  p.tL.rotation.setEulerAngles(0f, -thL, -lgs); p.tR.rotation.setEulerAngles(0f, -thR, lgs);
+                  p.cL.rotation.setEulerAngles(0f, knL, 0f); p.cR.rotation.setEulerAngles(0f, knR, 0f);
+                  p.aL.rotation.setEulerAngles(0f, -arL, -spr); p.aR.rotation.setEulerAngles(0f, -arR, spr);
+                  p.fL.rotation.setEulerAngles(0f, -elL, 0f); p.fR.rotation.setEulerAngles(0f, -elR, 0f);
+                  p.inst.calculateTransforms();
+              }
+
+              // ------------------------------------------------------------------ horse + wagon
+              void wheelParts(ModelBuilder mb, float r, float th) {
+                  float a = r * 0.8f;
+                  MeshPartBuilder pb = mb.part("w" + (pid++), GL20.GL_TRIANGLES, Usage.Position | Usage.Normal, wdWood);
+                  pb.box(th, 2 * a, 2 * a);
+                  pb.setVertexTransform(m4.idt().rotate(Vector3.X, 45f)); pb.box(th, 2 * a, 2 * a); pb.setVertexTransform(null);
+                  MeshPartBuilder p2 = mb.part("w" + (pid++), GL20.GL_TRIANGLES, Usage.Position | Usage.Normal, wdIron);
+                  p2.box(th + 0.06f, 0.2f, 0.2f);
+                  for (int k = 0; k < 4; k++) { p2.setVertexTransform(m4.idt().rotate(Vector3.X, k * 45f)); p2.box(th + 0.02f, 2 * a * 0.95f, 0.05f); }
+                  p2.setVertexTransform(null);
+              }
+
+              void buildAnimals() {
+                  wdWood = mat(new Color(0.5f, 0.34f, 0.18f, 1f), 0.9f); wdIron = mat(new Color(0.08f, 0.08f, 0.09f, 1f), 0.6f);
+                  Material dark = mat(new Color(0.3f, 0.2f, 0.1f, 1f), 0.9f), brown = mat(new Color(0.45f, 0.27f, 0.14f, 1f), 0.9f), mane = mat(new Color(0.12f, 0.08f, 0.05f, 1f), 0.9f), red = mat(new Color(0.6f, 0.12f, 0.1f, 1f), 0.9f);
+                  // ---- horse ----
+                  ModelBuilder mb = new ModelBuilder(); mb.begin(); ArrayList<Node[]> links = new ArrayList<Node[]>();
+                  Node body = nd(mb, "body", null, 0, 0, 0, links);
+                  bxs(mb, brown, 0, 1.15f, 0, 0.55f, 0.6f, 1.5f); bxs(mb, red, 0, 1.47f, -0.05f, 0.5f, 0.05f, 0.5f); bxs(mb, dark, 0, 1.52f, -0.1f, 0.3f, 0.08f, 0.4f);
+                  Node neck = nd(mb, "neck", body, 0, 1.3f, 0.7f, links); bxs(mb, brown, 0, 0.28f, 0.1f, 0.22f, 0.6f, 0.28f); bxs(mb, mane, 0, 0.3f, -0.05f, 0.06f, 0.6f, 0.1f);
+                  nd(mb, "head", neck, 0, 0.58f, 0.12f, links); bxs(mb, brown, 0, 0f, 0.22f, 0.2f, 0.22f, 0.5f, 0, -0.03f, 0.45f, 0.16f, 0.18f, 0.18f); bxs(mb, mane, -0.07f, 0.14f, 0f, 0.05f, 0.14f, 0.05f, 0.07f, 0.14f, 0f, 0.05f, 0.14f, 0.05f);
+                  nd(mb, "tail", body, 0, 1.3f, -0.75f, links); bxs(mb, mane, 0, -0.3f, -0.05f, 0.1f, 0.62f, 0.12f);
+                  String[] ln = {"FL", "FR", "BL", "BR"};
+                  for (int i = 0; i < 4; i++) {
+                      float lx = (i % 2 == 0 ? -0.17f : 0.17f), lz = i < 2 ? 0.55f : -0.55f;
+                      Node u = nd(mb, "u" + ln[i], body, lx, 0.88f, lz, links); bxs(mb, brown, 0, -0.2f, 0, 0.15f, 0.46f, 0.17f);
+                      nd(mb, "l" + ln[i], u, 0, -0.42f, 0, links); bxs(mb, brown, 0, -0.2f, 0, 0.11f, 0.4f, 0.13f); bxs(mb, mane, 0, -0.41f, 0.01f, 0.14f, 0.08f, 0.16f);
+                  }
+                  Model hm = mb.end(); relink(hm, links); owned.add(hm);
+                  horseI = new ModelInstance(hm); sm.addScene(new Scene(horseI));
+                  hn[0] = horseI.getNode("neck", true); hn[1] = horseI.getNode("head", true); hn[2] = horseI.getNode("tail", true);
+                  for (int i = 0; i < 4; i++) { hn[3 + i] = horseI.getNode("u" + ln[i], true); hn[7 + i] = horseI.getNode("l" + ln[i], true); }
+                  // ---- wagon (origin = rear axle, +Z forward) ----
+                  mb = new ModelBuilder(); mb.begin(); links = new ArrayList<Node[]>();
+                  Node wag = nd(mb, "wag", null, 0, 0, 0, links);
+                  bxs(mb, wdWood, 0, 0.8f, 0.4f, 1.5f, 0.1f, 3.2f, -0.72f, 1.05f, -0.1f, 0.06f, 0.4f, 2.4f, 0.72f, 1.05f, -0.1f, 0.06f, 0.4f, 2.4f, 0, 1.05f, -1.15f, 1.5f, 0.4f, 0.06f,
+                          0, 1.25f, 1.65f, 1.2f, 0.1f, 0.5f, 0, 1.55f, 1.4f, 1.2f, 0.5f, 0.08f, 0, 0.98f, 2.15f, 1.2f, 0.08f, 0.3f);
+                  bxs(mb, dark, -0.5f, 1.05f, 1.65f, 0.1f, 0.4f, 0.4f, 0.5f, 1.05f, 1.65f, 0.1f, 0.4f, 0.4f, -0.35f, 1.2f, -0.5f, 0.6f, 0.6f, 0.6f, 0.35f, 1.2f, -0.5f, 0.6f, 0.6f, 0.6f);
+                  bxs(mb, wdIron, 0, 0.55f, 0, 1.7f, 0.08f, 0.08f, 0, 1.2f, 0.5f, 0.5f, 0.7f, 0.5f);
+                  Node fa = nd(mb, "fa", wag, 0, 0, WB, links);
+                  bxs(mb, wdIron, 0, 0.42f, 0, 1.56f, 0.08f, 0.08f); bxs(mb, wdWood, 0, 0.5f, 1.2f, 0.1f, 0.1f, TONG, 0, 0.5f, TONG, 1.1f, 0.07f, 0.07f);
+                  nd(mb, "rl", wag, -0.85f, 0.55f, 0, links); wheelParts(mb, 0.55f, 0.1f);
+                  nd(mb, "rr", wag, 0.85f, 0.55f, 0, links); wheelParts(mb, 0.55f, 0.1f);
+                  nd(mb, "fl", fa, -0.78f, 0.42f, 0, links); wheelParts(mb, 0.42f, 0.1f);
+                  nd(mb, "fr", fa, 0.78f, 0.42f, 0, links); wheelParts(mb, 0.42f, 0.1f);
+                  Model wm = mb.end(); relink(wm, links); owned.add(wm);
+                  wagonI = new ModelInstance(wm); sm.addScene(new Scene(wagonI));
+                  wagFa = wagonI.getNode("fa", true); wRL = wagonI.getNode("rl", true); wRR = wagonI.getNode("rr", true); wFL = wagonI.getNode("fl", true); wFR = wagonI.getNode("fr", true);
+                  // parked in the yard by the station, horse hitched in front, all facing east
+                  rth = fph = hh = 90f; reP[0] = 62f; reP[1] = -70f; frP[0] = reP[0] + WB; frP[1] = reP[1];
+                  hoP[0] = frP[0] + TONG + HITCH; hoP[1] = reP[1];
+                  animals(0.016f);
+              }
+
+              void push(float[] p, float r) {
+                  for (float[] b : boxes) {
+                      if (b[4] < 0.5f) continue;
+                      float cx = MathUtils.clamp(p[0], b[0], b[3]), cz = MathUtils.clamp(p[1], b[2], b[5]), dx = p[0] - cx, dz = p[1] - cz, d2 = dx * dx + dz * dz;
+                      if (d2 < r * r) { if (d2 > 1e-6f) { float d = (float) Math.sqrt(d2); p[0] += dx / d * (r - d); p[1] += dz / d * (r - d); } else p[0] = b[0] - r; }
+                  }
+              }
+
+              /** The wagon is a real trailer: the pole is rigid with the front axle, which only rolls along its own heading, and the
+               *  rear axle only rolls along the body heading. So it cuts corners, swings wide and cannot spin on the spot. */
+              void pullWagon() {
+                  float hx = hoP[0] - HITCH * MathUtils.sinDeg(hh), hz = hoP[1] - HITCH * MathUtils.cosDeg(hh);
+                  float fdx = MathUtils.sinDeg(fph), fdz = MathUtils.cosDeg(fph);
+                  float f = (hx - frP[0]) * fdx + (hz - frP[1]) * fdz - TONG;
+                  frP[0] += fdx * f; frP[1] += fdz * f;
+                  fph = MathUtils.atan2(hx - frP[0], hz - frP[1]) * RAD;
+                  push(frP, 0.8f);
+                  float rdx = MathUtils.sinDeg(rth), rdz = MathUtils.cosDeg(rth);
+                  float g = (frP[0] - reP[0]) * rdx + (frP[1] - reP[1]) * rdz - WB;
+                  reP[0] += rdx * g; reP[1] += rdz * g;
+                  rth = MathUtils.atan2(frP[0] - reP[0], frP[1] - reP[1]) * RAD;
+                  push(reP, 0.8f);
+                  rollF += f / 0.42f * RAD; rollR += g / 0.55f * RAD;
+              }
+
+              void animals(float dt) {
+                  boolean ridden = st == St.RIDE || st == St.CART;
+                  float maxV = st == St.CART ? 6.5f : 10f;
+                  float tgt = ridden && jy > 0f ? jy * maxV : 0f;
+                  float lim = (tgt > hspd ? (hitched ? 1.4f : 2.8f) : (ridden && jy < -0.2f ? 6f : 1.8f)) * dt;
+                  hspd += MathUtils.clamp(tgt - hspd, -lim, lim);
+                  float rate = (hitched ? 55f : 105f) * MathUtils.clamp(0.25f + hspd / 3f, 0f, 1f);
+                  float dh = ridden ? -jx * rate * dt : 0f;
+                  float ang = angDiff(rth, hh);                                    // horse heading relative to the wagon body
+                  if (hitched && ((ang > 48f && dh > 0f) || (ang < -48f && dh < 0f))) { dh = 0f; hspd *= 1f - 0.8f * dt; }   // pole is at full lock
+                  for (int i = 0; i < 2; i++) {
+                      hh += dh * 0.5f;
+                      hoP[0] += MathUtils.sinDeg(hh) * hspd * dt * 0.5f; hoP[1] += MathUtils.cosDeg(hh) * hspd * dt * 0.5f;
+                      push(hoP, 0.9f);
+                      if (hitched) pullWagon();
+                  }
+                  // gait: walk -> trot -> gallop
+                  float sp = hspd, fr = sp < 0.15f ? 0f : 0.7f + 0.45f * (float) Math.sqrt(sp);
+                  hph += dt * fr * MathUtils.PI2;
+                  hamp += ((sp < 0.15f ? 0f : MathUtils.lerp(16f, 44f, MathUtils.clamp(sp / 9f, 0f, 1f))) - hamp) * (1f - (float) Math.exp(-10f * dt));
+                  float w = MathUtils.clamp((sp - 1.4f) / 2.2f, 0f, 1f), g = MathUtils.clamp((sp - 6f) / 3f, 0f, 1f), k = MathUtils.clamp(sp / 5f, 0f, 1f);
+                  float[] wk = {1.57f, 4.71f, 0f, 3.14f}, tr = {0f, 3.14f, 3.14f, 0f}, gl = {0f, 0.5f, 3.14f, 3.64f};
+                  for (int i = 0; i < 4; i++) {
+                      float off = MathUtils.lerp(MathUtils.lerp(wk[i], tr[i], w), gl[i], g);
+                      hn[3 + i].rotation.setEulerAngles(0f, -hamp * MathUtils.sin(hph + off), 0f);
+                      hn[7 + i].rotation.setEulerAngles(0f, 6f + hamp * 0.9f * Math.max(0f, MathUtils.cos(hph + off)), 0f);
+                  }
+                  hn[0].rotation.setEulerAngles(0f, 32f + 5f * k * MathUtils.sin(hph * 2f), 0f);
+                  hn[1].rotation.setEulerAngles(0f, 22f - 4f * k * MathUtils.sin(hph * 2f + 1f), 0f);
+                  hn[2].rotation.setEulerAngles(8f * MathUtils.sin(hph), 12f + sp * 1.5f, 0f);
+                  hbob = 0.05f * MathUtils.sin(hph * 2f) * k; wbob = 0.012f * MathUtils.sin(hph * 3.3f) * MathUtils.clamp(sp / 3f, 0f, 1f);
+                  horseI.transform.setToTranslation(hoP[0], hbob, hoP[1]).rotate(Vector3.Y, hh); horseI.calculateTransforms();
+                  wagonI.transform.setToTranslation(reP[0], wbob, reP[1]).rotate(Vector3.Y, rth);
+                  wagFa.rotation.setEulerAngles(MathUtils.clamp(angDiff(rth, fph), -55f, 55f), 0f, 0f);
+                  wRL.rotation.setEulerAngles(0f, rollR, 0f); wRR.rotation.setEulerAngles(0f, rollR, 0f);
+                  wFL.rotation.setEulerAngles(0f, rollF, 0f); wFR.rotation.setEulerAngles(0f, rollF, 0f);
+                  wagonI.calculateTransforms();
+              }
+
+              // ------------------------------------------------------------------ steam
+              void makePuffTex() {
+                  Pixmap pm = new Pixmap(64, 64, Pixmap.Format.RGBA8888);
+                  for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) {
+                      float dx = (x - 31.5f) / 32f, dy = (y - 31.5f) / 32f, a = MathUtils.clamp(1f - (float) Math.sqrt(dx * dx + dy * dy), 0f, 1f);
+                      pm.setColor(1f, 1f, 1f, a * a * (3f - 2f * a)); pm.drawPixel(x, y);
+                  }
+                  puffTex = new Texture(pm); pm.dispose(); puffTex.setFilter(Texture.TextureFilter.Linear, Texture.TextureFilter.Linear);
+                  puffRegion = new TextureRegion(puffTex);
+                  for (int i = 0; i < puffs.length; i++) { Puff p = new Puff(); p.d = Decal.newDecal(1f, 1f, puffRegion, true); puffs[i] = p; }
+              }
+              void emit(float x, float y, float z, float vx, float vy, float vz, float s0, float s1, float life, float a0, float buoy) {
+                  Puff p = null;
+                  for (int k = 0; k < puffs.length; k++) { Puff q = puffs[(puffI + k) % puffs.length]; if (!q.on) { p = q; puffI = (puffI + k + 1) % puffs.length; break; } }
+                  if (p == null) { p = puffs[puffI]; puffI = (puffI + 1) % puffs.length; }
+                  p.on = true; p.age = 0f; p.vx = vx; p.vy = vy; p.vz = vz; p.s0 = s0; p.s1 = s1; p.life = life; p.a0 = a0; p.buoy = buoy;
+                  p.d.setPosition(x, y, z);
+              }
+              void emitSteam(float dt) {
+                  float v = Math.abs(trainV), stop = 1f - MathUtils.clamp(v / 2.5f, 0f, 1f);
+                  // funnel: one chuff per piston stroke (4 per wheel turn), slow idle puffs when standing
+                  chuffAcc += (v < 0.3f ? 1.3f : 4f * v / (MathUtils.PI2 * 0.75f)) * dt;
+                  while (chuffAcc >= 1f) {
+                      chuffAcc -= 1f;
+                      int n = v > 9f ? 2 : 3;
+                      for (int i = 0; i < n; i++) {
+                          lw(loco, rf(0.08f), Y0 + 3.5f + i * 0.12f, 3.8f + rf(0.08f), tmp);
+                          emit(tmp.x, tmp.y, tmp.z, loco.vx * 0.85f + rf(0.4f), 3.2f + rf(0.8f) + v * 0.1f, loco.vz * 0.85f + rf(0.4f), 0.6f, 2.8f + v * 0.12f, 2.1f + rf(0.4f), 0.6f, 1.0f);
+                      }
+                  }
+                  // standing: steam jets out sideways at the cylinders and along the wheels
+                  if (stop > 0.02f) {
+                      sideAcc += dt * 26f * stop;
+                      float[] wz = {-1.3f, 0.8f, 2.6f, 3.7f};
+                      while (sideAcc >= 1f) {
+                          sideAcc -= 1f;
+                          for (int s = -1; s <= 1; s += 2) {
+                              boolean cyl = prng.nextFloat() < 0.6f;
+                              lw(loco, s * 1.35f, cyl ? 0.95f : 0.35f, cyl ? 2.9f + rf(0.5f) : wz[prng.nextInt(4)] + rf(0.3f), tmp);
+                              float out = 1.3f + prng.nextFloat() * 1.2f;
+                              emit(tmp.x, tmp.y, tmp.z, loco.cs * s * out + loco.vx + rf(0.3f), 0.3f + prng.nextFloat() * 0.7f, -loco.sn * s * out + loco.vz + rf(0.3f), 0.35f, 1.7f, 1.2f + prng.nextFloat() * 0.6f, 0.5f * stop + 0.1f, 0.35f);
+                          }
+                      }
+                  }
+                  // safety valve blowing off while the engine stands
+                  ventT -= dt;
+                  if (v < 0.5f && ventT <= 0f) {
+                      ventT = 7f + prng.nextFloat() * 6f;
+                      lw(loco, 0f, Y0 + 2.75f, 2.1f, tmp);
+                      for (int i = 0; i < 14; i++) emit(tmp.x + rf(0.1f), tmp.y, tmp.z + rf(0.1f), rf(0.5f), 6f + rf(1.5f), rf(0.5f), 0.4f, 2.2f, 1.6f + rf(0.4f), 0.55f, 0.5f);
+                  }
+              }
+              void updateSteam(float dt) {
+                  emitSteam(dt);
+                  float drag = 1f - Math.min(0.9f, 1.1f * dt);
+                  for (Puff p : puffs) if (p.on) {
+                      p.age += dt;
+                      if (p.age >= p.life) { p.on = false; continue; }
+                      float k = p.age / p.life;
+                      p.vx *= drag; p.vz *= drag; p.vy = p.vy * drag + p.buoy * dt;
+                      p.d.translate(p.vx * dt, p.vy * dt, p.vz * dt);
+                      float s = MathUtils.lerp(p.s0, p.s1, k); p.d.setDimensions(s, s);
+                      p.d.setColor(0.93f, 0.94f, 0.96f, p.a0 * (1f - k) * Math.min(1f, p.age * 6f));
+                      p.d.lookAt(cam.position, cam.up);
+                      db.add(p.d);
+                  }
+              }
+
+              // ------------------------------------------------------------------ gameplay
               void update(float dt) {
                   t += dt; hit = null; climbCool -= dt; msgT -= dt;
-                  if (teleQ) { teleQ = false; teleport(); }
-                  frame = pickFrame();
+                  if (useQ) { useQ = false; doUse(); }
+                  boolean animal = st == St.RIDE || st == St.CART;
+                  frame = animal ? null : pickFrame();
                   if (frame != null) toLocal(frame);
                   cb = frame != null ? frame.cb : boxes;
                   if (frame != null) eject();
-                  if (useQ) { useQ = false; doUse(); }
-                  float cy = camYaw * MathUtils.degreesToRadians, fx = MathUtils.sin(cy), fz = MathUtils.cos(cy);
+                  float cy = camYaw * DEG, fx = MathUtils.sin(cy), fz = MathUtils.cos(cy);
                   float mag = Math.min(1f, (float) Math.sqrt(jx * jx + jy * jy));
                   float dx = fx * jy - fz * jx, dz = fz * jy + fx * jx;   // world move direction (length = mag)
                   if (frame != null) { float ox = dx; dx = ox * frame.cs - dz * frame.sn; dz = ox * frame.sn + dz * frame.cs; }   // -> car space
+                  animals(dt);
 
-                  if (st == St.GROUND || st == St.AIR) {
+                  if (animal) {
+                      if (st == St.RIDE) { pos.set(hoP[0], 0.65f + hbob, hoP[1]); yaw = hh; }
+                      else { pos.set(seatX(), SEAT_Y - 0.8f + wbob, seatZ()); yaw = rth; }
+                      vel.setZero(); hSpeed = hspd; onGround = true;
+                      if (jumpQ) dismount();
+                  } else if (st == St.GROUND || st == St.AIR) {
                       float sp = mag < 0.05f ? 0 : (mag < 0.6f ? WALK * (mag / 0.6f) + 0.4f : (sprint ? SPRINT : RUN));
                       float tx = mag > 0.05f ? dx / mag * sp : 0, tz = mag > 0.05f ? dz / mag * sp : 0;
                       float acc = (onGround ? 32f : 9f) * dt;
                       vel.x += MathUtils.clamp(tx - vel.x, -acc, acc); vel.z += MathUtils.clamp(tz - vel.z, -acc, acc);
                       hSpeed = (float) Math.sqrt(vel.x * vel.x + vel.z * vel.z);
-                      if (hSpeed > 0.3f) { float ty = MathUtils.atan2(vel.x, vel.z) * MathUtils.radiansToDegrees; yaw += MathUtils.clamp(angDiff(yaw, ty), -900 * dt, 900 * dt); }
+                      if (hSpeed > 0.3f) { float ty = MathUtils.atan2(vel.x, vel.z) * RAD; yaw += MathUtils.clamp(angDiff(yaw, ty), -900 * dt, 900 * dt); }
                       coyote = onGround ? 0.12f : coyote - dt;
                       if (jumpQ && coyote > 0) { vel.y = JUMP_V; coyote = 0; onGround = false; }
                       moveX(vel.x * dt); moveZ(vel.z * dt); moveVertical(dt);
                       st = onGround ? St.GROUND : St.AIR;
-                      // wall -> climb
                       if (hit != null && mag > 0.3f && climbCool <= 0) {
                           float nx = hitAxis == 0 ? hitSign : 0, nz = hitAxis == 1 ? hitSign : 0;
                           boolean into = (-nx * dx - nz * dz) / mag > 0.5f;
@@ -918,7 +1265,7 @@ jobs:
                       } else wallTime = 0;
                   } else if (st == St.CLIMB) {
                       float[] b = wall; float nx = wallAxis == 0 ? wallSign : 0, nz = wallAxis == 1 ? wallSign : 0;
-                      yaw = MathUtils.atan2(-nx, -nz) * MathUtils.radiansToDegrees;
+                      yaw = MathUtils.atan2(-nx, -nz) * RAD;
                       if (wallAxis == 0) pos.x = wallSign > 0 ? b[3] + R + 0.02f : b[0] - R - 0.02f;
                       else pos.z = wallSign > 0 ? b[5] + R + 0.02f : b[2] - R - 0.02f;
                       float up = jy * CLIMB_SPEED, lat = jx * 1.5f * dt;
@@ -940,7 +1287,7 @@ jobs:
                       if (frame != loco || !hijacked) st = St.GROUND;
                       else {
                           pos.set(0f, Y0, -3.05f); vel.setZero(); hSpeed = 0; yaw = 0; onGround = true;
-                          trainTarget = MathUtils.clamp(trainTarget + jy * 6f * dt, -4f, 15f);
+                          trainTarget = lev * 15f;                       // the throttle lever sets the speed
                           if (jumpQ) st = St.GROUND;
                       }
                   } else { // MANTLE
@@ -962,13 +1309,12 @@ jobs:
                       if (gx * gx + gz * gz < 16f && Math.abs(pos.y - Y0) < 2f) { say("Guard: Hey! Get off my train, outlaw!"); guardWarnT = 10f; }
                   }
                   jumpQ = false;
-                  if (pos.y < -20) resetPlayer();
               }
 
               // ------------------------------------------------------------------ procedural animation
               void animate(float dt) {
                   for (int i = 0; i < NP; i++) Tg[i] = 0;
-                  Tg[DROP] = 84; Tg[ELL] = Tg[ELR] = 16; Tg[KNL] = Tg[KNR] = 4; Tg[INW] = 7;
+                  Tg[SPR] = 6; Tg[ELL] = Tg[ELR] = 14; Tg[KNL] = Tg[KNR] = 3;
                   float sp01 = MathUtils.clamp(hSpeed / SPRINT, 0, 1);
                   switch (st) {
                       case GROUND: {
@@ -978,13 +1324,12 @@ jobs:
                               float s = MathUtils.sin(phase), c = MathUtils.cos(phase);
                               Tg[THL] = s * A; Tg[THR] = -s * A; Tg[KNL] = 6 + K * Math.max(0, c); Tg[KNR] = 6 + K * Math.max(0, -c);
                               Tg[ARL] = -s * AA; Tg[ARR] = s * AA;
-                              Tg[ELL] = 16 + sp01 * (28 + 42 * Math.max(0, -s)); Tg[ELR] = 16 + sp01 * (28 + 42 * Math.max(0, s));   // elbow folds as the arm swings forward
-                              Tg[DROP] = 84 - 10 * sp01;
+                              Tg[ELL] = 14 + sp01 * (28 + 42 * Math.max(0, -s)); Tg[ELR] = 14 + sp01 * (28 + 42 * Math.max(0, s));
                               Tg[LEAN] = MathUtils.lerp(3, 20, sp01); Tg[TWIST] = s * MathUtils.lerp(4, 14, sp01);
                               Tg[BOB] = 0.03f * (MathUtils.cos(2 * phase) - 1) * sp01 - 0.02f;
                           } else {
                               float br = MathUtils.sin(t * 1.8f);
-                              Tg[LEAN] = br * 1.2f; Tg[ARL] = Tg[ARR] = 3 + br; Tg[ELL] = Tg[ELR] = 20 + br * 2;
+                              Tg[LEAN] = br * 1.2f; Tg[ARL] = Tg[ARR] = 3 + br; Tg[ELL] = Tg[ELR] = 16 + br * 2;
                           }
                           if (landT > 0) {
                               float c = landT / 0.3f; landT -= dt;
@@ -993,15 +1338,16 @@ jobs:
                           break;
                       }
                       case AIR: {
-                          if (vel.y > 0.5f) { Tg[THL] = 42; Tg[THR] = -10; Tg[KNL] = 90; Tg[KNR] = 35; Tg[ARL] = 60; Tg[ARR] = 45; Tg[DROP] = 70; Tg[ELL] = Tg[ELR] = 45; Tg[LEAN] = 8; }
-                          else { Tg[THL] = 20; Tg[THR] = -12; Tg[KNL] = 30; Tg[KNR] = 20; Tg[ARL] = Tg[ARR] = 20; Tg[DROP] = 62; Tg[ELL] = Tg[ELR] = 25; Tg[LEAN] = 3; }
+                          if (vel.y > 0.5f) { Tg[THL] = 42; Tg[THR] = -10; Tg[KNL] = 90; Tg[KNR] = 35; Tg[ARL] = 60; Tg[ARR] = 45; Tg[ELL] = Tg[ELR] = 45; Tg[LEAN] = 8; }
+                          else { Tg[THL] = 20; Tg[THR] = -12; Tg[KNL] = 30; Tg[KNR] = 20; Tg[ARL] = Tg[ARR] = 20; Tg[ELL] = Tg[ELR] = 25; Tg[LEAN] = 3; }
+                          Tg[SPR] = 25;
                           break;
                       }
-                      case CLIMB: {   // hand-over-hand, diagonal feet: left foot steps while the right hand reaches
+                      case CLIMB: {
                           float s = MathUtils.sin(climbPhase);
-                          float rL = 0.5f + 0.5f * s, rR = 1f - rL;     // 1 = hand reaching high, 0 = hand pulling down
-                          Tg[DROP] = 68; Tg[INW] = 0;
-                          Tg[ARL] = 112 + 58 * rL; Tg[ARR] = 112 + 58 * rR;
+                          float rL = 0.5f + 0.5f * s, rR = 1f - rL;
+                          Tg[SPR] = 0;
+                          Tg[ARL] = 125 + 45 * rL; Tg[ARR] = 125 + 45 * rR;
                           Tg[ELL] = 95 - 85 * rL;  Tg[ELR] = 95 - 85 * rR;
                           Tg[THL] = 14 + 62 * rR;  Tg[KNL] = 22 + 85 * rR;
                           Tg[THR] = 14 + 62 * rL;  Tg[KNR] = 22 + 85 * rL;
@@ -1009,13 +1355,24 @@ jobs:
                           break;
                       }
                       case DRIVE: {
-                          Tg[ARL] = Tg[ARR] = 58; Tg[ELL] = Tg[ELR] = 38; Tg[DROP] = 80; Tg[INW] = 0;
+                          Tg[ARL] = Tg[ARR] = 52; Tg[ELL] = Tg[ELR] = 40; Tg[SPR] = 0;
                           Tg[LEAN] = 5 + MathUtils.sin(t * 2.2f); Tg[THL] = 4; Tg[THR] = -4;
+                          break;
+                      }
+                      case RIDE: {
+                          float g = MathUtils.clamp(hspd / 9f, 0f, 1f);
+                          Tg[THL] = Tg[THR] = 48; Tg[KNL] = Tg[KNR] = 62; Tg[LGS] = 24; Tg[ARL] = Tg[ARR] = 38; Tg[ELL] = Tg[ELR] = 48; Tg[SPR] = 0;
+                          Tg[LEAN] = 6 + 16 * g; Tg[BOB] = -0.04f;
+                          break;
+                      }
+                      case CART: {
+                          Tg[THL] = Tg[THR] = 88; Tg[KNL] = Tg[KNR] = 88; Tg[LGS] = 4; Tg[ARL] = Tg[ARR] = 42; Tg[ELL] = Tg[ELR] = 58; Tg[SPR] = 0;
+                          Tg[LEAN] = 4 + MathUtils.sin(t * 2f);
                           break;
                       }
                       default: { // MANTLE
                           float p = Math.min(1f, mantleT), sn = MathUtils.sin(p * MathUtils.PI);
-                          Tg[ARL] = Tg[ARR] = MathUtils.lerp(150, 10, p); Tg[ELL] = Tg[ELR] = 25 + 60 * sn; Tg[DROP] = 72;
+                          Tg[ARL] = Tg[ARR] = MathUtils.lerp(150, 10, p); Tg[ELL] = Tg[ELR] = 25 + 60 * sn;
                           Tg[THL] = MathUtils.lerp(70, 0, p); Tg[KNL] = MathUtils.lerp(105, 8, p); Tg[THR] = MathUtils.lerp(30, 0, p); Tg[KNR] = MathUtils.lerp(70, 8, p);
                           Tg[LEAN] = 28 * sn;
                       }
@@ -1023,41 +1380,27 @@ jobs:
                   float k = 1f - (float) Math.exp(-14f * dt);
                   for (int i = 0; i < NP; i++) P[i] += (Tg[i] - P[i]) * k;
 
-                  // body reacts to the train accelerating / going round the bend (lean toward the acceleration)
-                  float ps = localYaw * MathUtils.degreesToRadians;
+                  // body reacts to the train accelerating / going round the bend
+                  float ps = localYaw * DEG;
                   float fwd = swayK * (leanX * MathUtils.sin(ps) + leanZ * MathUtils.cos(ps));
                   float lft = swayK * (leanX * MathUtils.cos(ps) - leanZ * MathUtils.sin(ps));
                   float roll = -lft, lean = P[LEAN] + fwd;
                   float vib = swayK * 0.008f * Math.min(1f, Math.abs(trainV) / 8f) * (1f + MathUtils.sin(t * 26f));
-
-                  D("SKEL Pelvis", 0, -P[TWIST] * 0.6f, -roll * 0.3f);
-                  float sl = lean / 3f;
-                  D("SKEL Spine1", sl, P[TWIST] / 3f, roll / 3f); D("SKEL Spine3", sl, P[TWIST] / 3f, roll / 3f); D("SKEL Spine5", sl, P[TWIST] / 3f, roll / 3f);
-                  D("SKEL Head", -lean * 0.7f, -P[TWIST] * 0.3f, -roll * 0.5f);
-                  D("SKEL L Thigh", -P[THL], 0, 0); D("SKEL L Calf", P[KNL], 0, 0); D("SKEL L Foot", P[THL] - P[KNL], 0, 0);
-                  D("SKEL R Thigh", -P[THR], 0, 0); D("SKEL R Calf", P[KNR], 0, 0); D("SKEL R Foot", P[THR] - P[KNR], 0, 0);
-                  armQ("SKEL L UpperArm", 1f, -P[ARL], -P[DROP]); D("SKEL L Forearm", -P[ELL], 0, 0);
-                  armQ("SKEL R UpperArm", -1f, -P[ARR], P[DROP]); D("SKEL R Forearm", -P[ELR], 0, 0);
-
-                  ModelInstance mi = player.modelInstance;
-                  mi.transform.setToTranslation(pos.x, pos.y + P[BOB] + vib, pos.z).rotate(Vector3.Y, yaw).scale(S, S, S);
-                  gs[0].idt();
-                  for (Node n : mi.nodes) pose(n, 0);
-                  mi.calculateTransforms();
+                  player.inst.transform.setToTranslation(pos.x, pos.y + vib, pos.z).rotate(Vector3.Y, yaw);
+                  pose(player, P[THL], P[THR], P[KNL], P[KNR], P[ARL], P[ARR], P[ELL], P[ELR], lean, P[TWIST], roll, P[SPR], P[LGS], P[BOB]);
               }
 
               void updateCam(float dt) {
-                  boolean drv = st == St.DRIVE;
-                  if (drv) {
-                      tmp.set(pos.x + loco.sn * 4f, pos.y + 1.8f, pos.z + loco.cs * 4f);
-                      if (camPtr < 0) camYaw += angDiff(camYaw, loco.yaw) * (1f - (float) Math.exp(-2.5f * dt));
-                  } else tmp.set(pos.x, pos.y + 1.4f, pos.z);
-                  camTarget.lerp(tmp, 1f - (float) Math.exp(-(frame != null ? 60f : 12f) * dt));
+                  boolean drv = st == St.DRIVE, ani = st == St.RIDE || st == St.CART;
+                  if (drv) tmp.set(pos.x + loco.sn * 4f, pos.y + 1.8f, pos.z + loco.cs * 4f);
+                  else tmp.set(pos.x, pos.y + (ani ? 1.2f : 1.4f), pos.z);
+                  if ((drv || ani) && camPtr < 0) camYaw += angDiff(camYaw, drv ? loco.yaw : yaw) * (1f - (float) Math.exp(-2.5f * dt));
+                  camTarget.lerp(tmp, 1f - (float) Math.exp(-(frame != null ? 60f : ani ? 16f : 12f) * dt));
                   boolean ins = insideCar != null;
                   float kk = 1f - (float) Math.exp(-6f * dt);
-                  camD += ((drv ? 13f : ins ? 3.4f : camDist) - camD) * kk;
-                  camP += ((drv ? 30f : ins ? Math.max(camPitch, 50f) : camPitch) - camP) * kk;
-                  float cyr = camYaw * MathUtils.degreesToRadians, cp = camP * MathUtils.degreesToRadians;
+                  camD += ((drv ? 13f : ani ? (st == St.CART ? 9f : 6.5f) : ins ? 3.4f : camDist) - camD) * kk;
+                  camP += ((drv ? 30f : ani ? 20f : ins ? Math.max(camPitch, 50f) : camPitch) - camP) * kk;
+                  float cyr = camYaw * DEG, cp = camP * DEG;
                   cam.position.set(camTarget.x - MathUtils.sin(cyr) * camD * MathUtils.cos(cp), camTarget.y + MathUtils.sin(cp) * camD,
                           camTarget.z - MathUtils.cos(cyr) * camD * MathUtils.cos(cp));
                   if (cam.position.y < 0.3f) cam.position.y = 0.3f;
@@ -1067,41 +1410,64 @@ jobs:
               // ------------------------------------------------------------------ render + HUD
               @Override public void render() {
                   float dt = Math.min(Gdx.graphics.getDeltaTime(), 0.05f);
-                  update(dt); updateRoofs(); animate(dt); updateCam(dt);
+                  update(dt); updateRoofs(); animate(dt); updateCam(dt); updateSteam(dt);
                   ScreenUtils.clear(0.55f, 0.76f, 0.95f, 1f, true);
                   sm.update(dt); sm.render();
+                  db.flush(); Gdx.gl.glDepthMask(true);
                   drawHud();
               }
 
-              String useLabel() {
-                  float wx = pos.x - loco.x, wz = pos.z - loco.z;
-                  boolean near = cabTest(wx * loco.cs - wz * loco.sn, wx * loco.sn + wz * loco.cs, pos.y);
-                  return !near ? "USE" : !hijacked ? "HIJACK" : st == St.DRIVE ? "EXIT" : "DRIVE";
+              int btnAt(float x, float y) {
+                  for (int i = 0; i < NB; i++) {
+                      if ((i == 3 || i == 5) && st != St.DRIVE) continue;
+                      float dx = x - btn[i][0], dy = y - btn[i][1]; if (dx * dx + dy * dy <= btn[i][2] * btn[i][2] * 1.3f) return i;
+                  }
+                  return -1;
               }
 
-              int btnAt(float x, float y) {
-                  for (int i = 0; i < NB; i++) { float dx = x - btn[i][0], dy = y - btn[i][1]; if (dx * dx + dy * dy <= btn[i][2] * btn[i][2] * 1.3f) return i; }
-                  return -1;
+              void drawLever(float h) {
+                  float w = 0.07f * h, hy = lvY0 + lev * (lvY1 - lvY0);
+                  shape.setColor(0.08f, 0.06f, 0.05f, 0.75f); shape.rect(lvX - w / 2, lvY0 - 0.05f * h, w, lvY1 - lvY0 + 0.1f * h);
+                  shape.setColor(0.85f, 0.62f, 0.15f, 0.9f);
+                  for (int i = 0; i <= 10; i++) shape.rect(lvX + w / 2, lvY0 + (lvY1 - lvY0) * i / 10f - 0.004f * h, (i % 5 == 0 ? 0.06f : 0.035f) * h, 0.008f * h);
+                  shape.rectLine(lvX, lvY0 - 0.03f * h, lvX, hy, 0.02f * h);
+                  shape.setColor(0.75f, 0.1f, 0.08f, 1f); shape.circle(lvX, hy, 0.05f * h, 24);
+                  shape.setColor(0.9f, 0.7f, 0.2f, 1f); shape.circle(lvX, hy, 0.022f * h, 16);
               }
 
               void drawHud() {
                   Gdx.gl.glDisable(GL20.GL_DEPTH_TEST); Gdx.gl.glEnable(GL20.GL_BLEND); Gdx.gl.glBlendFunc(GL20.GL_SRC_ALPHA, GL20.GL_ONE_MINUS_SRC_ALPHA);
                   float h = Gdx.graphics.getHeight();
+                  boolean drv = st == St.DRIVE;
+                  Piece nj = drv ? nextJunction() : null;
                   shape.begin(ShapeRenderer.ShapeType.Filled);
-                  float mr = h * 0.14f;   // joystick is always visible
-                  shape.setColor(1, 1, 1, 0.16f); shape.circle(joyCx, joyCy, mr, 40);
-                  shape.setColor(1, 1, 1, 0.38f); shape.circle(joyCx + jx * mr, joyCy + jy * mr, mr * 0.42f, 28);
+                  if (drv) drawLever(h);
+                  else {
+                      float mr = h * 0.14f;
+                      shape.setColor(1, 1, 1, 0.16f); shape.circle(joyCx, joyCy, mr, 40);
+                      shape.setColor(1, 1, 1, 0.38f); shape.circle(joyCx + jx * mr, joyCy + jy * mr, mr * 0.42f, 28);
+                  }
                   for (int i = 0; i < NB; i++) {
-                      boolean on = btnPtr[i] >= 0 || (i == 2 && sprint);
+                      if ((i == 3 || i == 5) && !drv) continue;
+                      boolean on = btnPtr[i] >= 0 || (i == 2 && sprint) || (i == 3 && nj != null && nj.sel == 0) || (i == 5 && nj != null && nj.sel == 1);
                       shape.setColor(on ? 1f : 0.1f, on ? 0.7f : 0.1f, 0.1f, on ? 0.6f : 0.4f); shape.circle(btn[i][0], btn[i][1], btn[i][2], 32);
                   }
                   shape.end();
                   batch.begin();
                   btnLabel[4] = useLabel();
-                  for (int i = 0; i < NB; i++) { layout.setText(font, btnLabel[i]); font.draw(batch, btnLabel[i], btn[i][0] - layout.width / 2, btn[i][1] + layout.height / 2); }
-                  font.draw(batch, st + "  spd " + String.format("%.1f", hSpeed) + "  h " + String.format("%.1f", pos.y) + "  fps " + Gdx.graphics.getFramesPerSecond() + "  " + status + "  train " + String.format("%.1f", trainV) + (hijacked ? " HIJACKED" : ""), 12, h - 10);
+                  for (int i = 0; i < NB; i++) {
+                      if ((i == 3 || i == 5) && !drv) continue;
+                      layout.setText(font, btnLabel[i]); font.draw(batch, btnLabel[i], btn[i][0] - layout.width / 2, btn[i][1] + layout.height / 2);
+                  }
+                  if (drv) {
+                      font.draw(batch, "THROTTLE", lvX - 0.06f * h, lvY1 + 0.11f * h);
+                      font.draw(batch, String.format("%.0f km/h", trainV * 3.6f), lvX - 0.06f * h, lvY0 - 0.07f * h);
+                      String jt = nj == null ? "" : String.format("Junction in %.0f m  ->  %s", jDist, nj.sel == 0 ? "MAINLINE" : "BRANCH");
+                      layout.setText(font, jt); font.draw(batch, jt, (Gdx.graphics.getWidth() - layout.width) / 2, h * 0.92f);
+                  }
+                  font.draw(batch, st + "  spd " + String.format("%.1f", hSpeed) + "  fps " + Gdx.graphics.getFramesPerSecond() + "  train " + String.format("%.1f", trainV) + (hijacked ? " HIJACKED" : ""), 12, h - 10);
                   if (msgT > 0) { layout.setText(font, msgText); font.draw(batch, msgText, (Gdx.graphics.getWidth() - layout.width) / 2, h * 0.82f); }
-                  font.draw(batch, "Left: move | Right: look | JUMP | hold CLIMB (or push into a wall) | SPRINT toggles | TRAIN = hop aboard | USE in the loco cab = hijack", 12, 24);
+                  font.draw(batch, "Left: move | Right: look | JUMP | CLIMB | SPRINT | USE at the loco cab, the horse or the wagon seat", 12, 24);
                   batch.end();
                   Gdx.gl.glEnable(GL20.GL_DEPTH_TEST);
               }
@@ -1113,123 +1479,23 @@ jobs:
                   font.getData().setScale(Math.max(1f, h / 540f));
                   float u = h;
                   joyCx = 0.28f * h; joyCy = 0.3f * h;
+                  lvX = 0.2f * h; lvY0 = 0.14f * h; lvY1 = 0.62f * h;
                   btn[0][0] = w - 0.2f * u; btn[0][1] = 0.22f * u; btn[0][2] = 0.11f * u;
                   btn[1][0] = w - 0.45f * u; btn[1][1] = 0.14f * u; btn[1][2] = 0.085f * u;
                   btn[2][0] = w - 0.12f * u; btn[2][1] = 0.52f * u; btn[2][2] = 0.085f * u;
-                  btn[3][0] = w - 0.07f * u; btn[3][1] = h - 0.07f * u; btn[3][2] = 0.05f * u;
+                  btn[3][0] = w - 0.72f * u; btn[3][1] = 0.30f * u; btn[3][2] = 0.085f * u;
                   btn[4][0] = w - 0.38f * u; btn[4][1] = 0.42f * u; btn[4][2] = 0.085f * u;
-                  btn[5][0] = w - 0.07f * u; btn[5][1] = h - 0.22f * u; btn[5][2] = 0.05f * u;
+                  btn[5][0] = w - 0.72f * u; btn[5][1] = 0.52f * u; btn[5][2] = 0.085f * u;
               }
 
               @Override public void dispose() {
-                  sm.dispose(); asset.dispose(); envModel.dispose(); trackModel.dispose(); engModel.dispose(); guardModel.dispose(); for (Car c : cars) { if (c.wheelModel != null) c.wheelModel.dispose(); c.model.dispose(); if (c.roofModel != null) c.roofModel.dispose(); } grass.dispose(); batch.dispose(); shape.dispose(); font.dispose();
+                  sm.dispose(); envModel.dispose(); trackModel.dispose();
+                  for (Model m : owned) m.dispose();
+                  for (Car c : cars) { if (c.wheelModel != null) c.wheelModel.dispose(); c.model.dispose(); if (c.roofModel != null) c.roofModel.dispose(); }
+                  grass.dispose(); puffTex.dispose(); db.dispose(); batch.dispose(); shape.dispose(); font.dispose();
               }
           }
           G8_EOF
-          mkdir -p "$(dirname 'prep_glb.py')"
-          cat > 'prep_glb.py' <<'G9_EOF'
-          #!/usr/bin/env python3
-          """Usage: prep_glb.py in.glb out.glb
-          Shrinks a rigged GLB's skin to the body bones (SKEL ...) so it fits mobile shader limits.
-           - node matrices are baked into clean translation/rotation/scale
-           - vertices weighted to dropped bones are re-assigned to their nearest kept ancestor
-           - inverse bind matrices of the kept bones are rebuilt from the rest pose (so rest pose is unchanged)
-          Pure standard library. Unskinned GLBs are copied unchanged."""
-          import struct, json, re, sys, shutil, math, os
-          sys.setrecursionlimit(10000)
-          src, dst = sys.argv[1], sys.argv[2]
-          f = open(src, 'rb').read()
-          clen, _ = struct.unpack('<II', f[12:20]); j = json.loads(f[20:20 + clen])
-          off = 20 + clen; blen, _ = struct.unpack('<II', f[off:off + 8]); bin_ = bytearray(f[off + 8:off + 8 + blen])
-          if not j.get('skins'):
-              shutil.copyfile(src, dst); print('no skin, copied'); sys.exit(0)
-
-          def decompose(m):
-              c = [m[0:3], m[4:7], m[8:11]]; t = m[12:15]
-              s = [math.sqrt(sum(x * x for x in col)) for col in c]
-              det = (c[0][0] * (c[1][1] * c[2][2] - c[2][1] * c[1][2]) - c[1][0] * (c[0][1] * c[2][2] - c[2][1] * c[0][2]) + c[2][0] * (c[0][1] * c[1][2] - c[1][1] * c[0][2]))
-              if det < 0: s[0] = -s[0]
-              r = [[c[k][i] / s[k] for k in range(3)] for i in range(3)]
-              tr = r[0][0] + r[1][1] + r[2][2]
-              if tr > 0:
-                  S = math.sqrt(tr + 1) * 2; w = S / 4; x = (r[2][1] - r[1][2]) / S; y = (r[0][2] - r[2][0]) / S; z = (r[1][0] - r[0][1]) / S
-              elif r[0][0] > r[1][1] and r[0][0] > r[2][2]:
-                  S = math.sqrt(1 + r[0][0] - r[1][1] - r[2][2]) * 2; w = (r[2][1] - r[1][2]) / S; x = S / 4; y = (r[0][1] + r[1][0]) / S; z = (r[0][2] + r[2][0]) / S
-              elif r[1][1] > r[2][2]:
-                  S = math.sqrt(1 + r[1][1] - r[0][0] - r[2][2]) * 2; w = (r[0][2] - r[2][0]) / S; x = (r[0][1] + r[1][0]) / S; y = S / 4; z = (r[1][2] + r[2][1]) / S
-              else:
-                  S = math.sqrt(1 + r[2][2] - r[0][0] - r[1][1]) * 2; w = (r[1][0] - r[0][1]) / S; x = (r[0][2] + r[2][0]) / S; y = (r[1][2] + r[2][1]) / S; z = S / 4
-              return t, [x, y, z, w], s
-
-          for n in j['nodes']:
-              if 'matrix' in n:
-                  t, q, sc = decompose(n.pop('matrix'))
-                  n['translation'] = t; n['rotation'] = q; n['scale'] = sc
-
-          nodes = j['nodes']; parent = {}
-          for i, n in enumerate(nodes):
-              for c in n.get('children', []): parent[c] = i
-          sk = j['skins'][0]; joints = sk['joints']
-          name = lambda i: nodes[i].get('name', '')
-          def ok(n): return (n.startswith('SKEL ') or n.startswith('root')) and 'Finger' not in n and '_end' not in n
-          keep = [i for i in joints if ok(name(i))]
-          if len(keep) < 5:
-              shutil.copyfile(src, dst); print('unknown rig, copied'); sys.exit(0)
-          ks = set(keep); idx = {n: k for k, n in enumerate(keep)}
-          def nearest(i):
-              while i is not None and i not in ks: i = parent.get(i)
-              return keep[0] if i is None else i
-          o2n = [idx[nearest(n)] for n in joints]
-
-          fmt = {5121: ('B', 1), 5123: ('H', 2)}
-          done = set()
-          for m in j['meshes']:
-              for p in m['primitives']:
-                  a = j['accessors'][p['attributes']['JOINTS_0']]; bv = j['bufferViews'][a['bufferView']]
-                  ch, sz = fmt[a['componentType']]
-                  stride = bv.get('byteStride') or 4 * sz; o = bv.get('byteOffset', 0) + a.get('byteOffset', 0)
-                  if (o, a['count']) in done: continue
-                  done.add((o, a['count']))
-                  for v in range(a['count']):
-                      q = o + v * stride
-                      vals = struct.unpack_from('<4' + ch, bin_, q)
-                      struct.pack_into('<4' + ch, bin_, q, *[o2n[x] for x in vals])
-
-          # rest-pose global matrices -> inverse bind matrices
-          def trs(n):
-              t = n.get('translation', [0, 0, 0]); x, y, z, w = n.get('rotation', [0, 0, 0, 1]); s = n.get('scale', [1, 1, 1])
-              r = [[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)], [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)], [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]]
-              return [[r[i][0] * s[0], r[i][1] * s[1], r[i][2] * s[2], t[i]] for i in range(3)] + [[0, 0, 0, 1]]
-          def mm(a, b): return [[sum(a[i][k] * b[k][c] for k in range(4)) for c in range(4)] for i in range(4)]
-          def inv(m):
-              a = [row[:] + [1.0 if i == k else 0.0 for k in range(4)] for i, row in enumerate(m)]
-              for c in range(4):
-                  p = max(range(c, 4), key=lambda r: abs(a[r][c])); a[c], a[p] = a[p], a[c]
-                  d = a[c][c]; a[c] = [v / d for v in a[c]]
-                  for r in range(4):
-                      if r != c:
-                          fct = a[r][c]; a[r] = [v - fct * w for v, w in zip(a[r], a[c])]
-              return [row[4:] for row in a]
-          G = {}
-          def glob(i):
-              if i not in G:
-                  m = trs(nodes[i]); G[i] = mm(glob(parent[i]), m) if i in parent else m
-              return G[i]
-          new = b''
-          for nid in keep:
-              m = inv(glob(nid)); new += struct.pack('<16f', *[m[r][c] for c in range(4) for r in range(4)])
-          while len(bin_) % 4: bin_.append(0)
-          start = len(bin_); bin_ += new
-          j['bufferViews'].append({'buffer': 0, 'byteOffset': start, 'byteLength': len(new)})
-          j['accessors'].append({'bufferView': len(j['bufferViews']) - 1, 'componentType': 5126, 'count': len(keep), 'type': 'MAT4'})
-          sk['inverseBindMatrices'] = len(j['accessors']) - 1; sk['joints'] = keep
-          j['buffers'][0]['byteLength'] = len(bin_)
-          js = json.dumps(j, separators=(',', ':')).encode()
-          while len(js) % 4: js += b' '
-          out = struct.pack('<4sII', b'glTF', 2, 28 + len(js) + len(bin_)) + struct.pack('<II', len(js), 0x4E4F534A) + js + struct.pack('<II', len(bin_), 0x004E4942) + bytes(bin_)
-          open(dst, 'wb').write(out)
-          print('skin reduced: %d -> %d bones' % (len(joints), len(keep)))
-          G9_EOF
           mkdir -p "$(dirname 'make_icon.py')"
           cat > 'make_icon.py' <<'G10_EOF'
           from PIL import Image, ImageDraw
@@ -1259,11 +1525,6 @@ jobs:
           echo "== looking for game content in the repo =="
           A=app/src/main/assets; mkdir -p "$A"
           for z in $(find .. -path ../game -prune -o -iname '*.zip' -print); do echo "extract $z"; unzip -o -q "$z" -d "$A"; done
-          GLB=$(find .. "$A" -path ../game -prune -o -iname '*.glb' -print | head -n 1)
-          if [ -z "$GLB" ]; then echo "ERROR: no .glb model found. Upload your Morgan .glb file anywhere in the repo."; exit 1; fi
-          echo "model: $GLB"
-          python3 prep_glb.py "$GLB" "$A/player.glb"
-          for g in "$A"/*.glb; do [ "$(basename "$g")" = "player.glb" ] || rm -f "$g"; done
           pip install -q --break-system-packages pillow 2>/dev/null || pip install -q pillow || true
           python3 make_icon.py
           ls -la "$A"
