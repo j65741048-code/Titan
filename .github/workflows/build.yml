@@ -245,7 +245,7 @@ jobs:
 
               // ---- train ----
               static final float TR = 56f, Y0 = 0.8f, GAP = 1.2f;          // track radius, floor height, gap between cars
-              static final int M_PAINT = 0, M_WOOD = 1, M_IRON = 2, M_BRASS = 3, M_RED = 4, M_GRAY = 5, M_COAL = 6, M_SEAT = 7, M_ROOF = 8, M_GREEN = 9, M_BLUE = 10;
+              static final int M_PAINT = 0, M_WOOD = 1, M_IRON = 2, M_BRASS = 3, M_RED = 4, M_GRAY = 5, M_COAL = 6, M_SEAT = 7, M_ROOF = 8, M_GREEN = 9, M_BLUE = 10, M_BROWN = 11;
               static final int NB = 6;
 
               static class Car {
@@ -253,10 +253,13 @@ jobs:
                   boolean hasRoof, roofOn;
                   final ArrayList<float[]> vis = new ArrayList<float[]>();   // {mat, roof, x0,y0,z0, x1,y1,z1}
                   final ArrayList<float[]> cb = new ArrayList<float[]>();    // car-local collision boxes
-                  Model model, roofModel; ModelInstance inst, roofInst; Scene scene, roofScene;
+                  Model model, roofModel, wheelModel; ModelInstance inst, roofInst, wheelInst; Scene scene, roofScene, wheelScene;
+                  final ArrayList<float[]> wh = new ArrayList<float[]>();   // wheels {z, radius, thickness}
+                  Node[] wn; float[] wr;
               }
               final ArrayList<Car> cars = new ArrayList<Car>();
-              Car loco, frame, insideCar;
+              Car loco, caboose, frame, insideCar;
+              Model guardModel; Scene guardScene; ModelInstance guardInst; float guardWarnT;
               ArrayList<float[]> cb = boxes;                                 // collision set currently in use (world or one car)
               Material[] tm; Model trackModel, engModel; Scene engScene; ModelInstance engInst;
               float trainS = TR * MathUtils.PI / 2f, trainV = 7f, trainTarget = 7f;
@@ -265,6 +268,7 @@ jobs:
               final Vector3 engPos = new Vector3(), engVel = new Vector3();
               float engYaw, engT, leanX, leanZ, swayK, localYaw, camD = 5.2f, camP = 18f, msgT;
               String msgText = "";
+              final Vector3 av1 = new Vector3(), av2 = new Vector3();
 
               // player state
               St st = St.AIR;
@@ -420,7 +424,7 @@ jobs:
               void mir(Car c, int m, boolean solid, boolean roof, float xa, float ya, float za, float xb, float yb, float zb) {
                   bx(c, m, solid, roof, xa, ya, za, xb, yb, zb); bx(c, m, solid, roof, -xa, ya, za, -xb, yb, zb);
               }
-              void wheel(Car c, float zc, float len, float hgt, float th) { mir(c, M_IRON, false, false, 0.97f - th / 2, 0f, zc - len / 2, 0.97f + th / 2, hgt, zc + len / 2); }
+              void wheel(Car c, float zc, float len, float hgt, float th) { c.wh.add(new float[]{zc, hgt / 2, th}); }
 
               /** side wall with open window bays (the player can see - and climb - through them) */
               void windowWall(Car c, float xa, float xb, float za, float zb, float bay, int m) {
@@ -520,6 +524,116 @@ jobs:
                   return c;
               }
 
+              Car buildFlatbed() {
+                  Car c = new Car(); c.len = 8f; float h = 4f;
+                  bx(c, M_WOOD, true, false, -1.4f, 0.55f, -h, 1.4f, Y0, h);
+                  bx(c, M_IRON, false, false, -0.5f, 0.3f, -h + 0.3f, 0.5f, 0.55f, h - 0.3f);
+                  wheel(c, -2.7f, 0.7f, 0.6f, 0.14f); wheel(c, -1.7f, 0.7f, 0.6f, 0.14f); wheel(c, 1.7f, 0.7f, 0.6f, 0.14f); wheel(c, 2.7f, 0.7f, 0.6f, 0.14f);
+                  mir(c, M_IRON, true, false, 1.3f, Y0, -h, 1.4f, Y0 + 0.4f, h);                       // low side rail (step over it)
+                  for (int k = 0; k < 5; k++) mir(c, M_IRON, false, false, 1.3f, Y0, -h + 0.2f + k * 1.9f, 1.4f, Y0 + 0.9f, -h + 0.35f + k * 1.9f);
+                  step(c, h, 1f); step(c, -h, -1f);
+                  bx(c, M_BROWN, true, false, -1.0f, Y0, -3.5f, 0.3f, Y0 + 1.2f, -2.0f);               // cargo
+                  bx(c, M_WOOD, true, false, -0.3f, Y0, 2.0f, 1.0f, Y0 + 0.9f, 3.4f);
+                  bx(c, M_COAL, true, false, -1.1f, Y0, 1.9f, -0.4f, Y0 + 0.6f, 3.3f);
+                  bx(c, M_GRAY, true, false, 0.7f, Y0, -3.4f, 1.2f, Y0 + 0.8f, -2.9f); bx(c, M_GRAY, true, false, 0.7f, Y0, -2.8f, 1.2f, Y0 + 0.8f, -2.3f);
+                  return c;
+              }
+
+              Car buildBoxcar(int v) {
+                  Car c = new Car(); c.len = 8f; float h = 4f; int paint = v % 2 == 0 ? M_BROWN : M_PAINT;
+                  bx(c, M_WOOD, true, false, -1.4f, 0.55f, -h, 1.4f, Y0, h);
+                  bx(c, M_IRON, false, false, -0.5f, 0.3f, -h + 0.3f, 0.5f, 0.55f, h - 0.3f);
+                  wheel(c, -2.7f, 0.7f, 0.6f, 0.14f); wheel(c, -1.7f, 0.7f, 0.6f, 0.14f); wheel(c, 1.7f, 0.7f, 0.6f, 0.14f); wheel(c, 2.7f, 0.7f, 0.6f, 0.14f);
+                  for (int s = -1; s <= 1; s += 2) {
+                      float xa = s > 0 ? 1.25f : -1.4f, xb = s > 0 ? 1.4f : -1.25f;
+                      bx(c, paint, true, false, xa, Y0, -h, xb, Y0 + 2.5f, -1.1f);                  // side wall with a sliding-door opening
+                      bx(c, paint, true, false, xa, Y0, 1.1f, xb, Y0 + 2.5f, h);
+                      bx(c, paint, true, false, xa, Y0 + 2.2f, -1.1f, xb, Y0 + 2.5f, 1.1f);
+                      bx(c, M_WOOD, false, false, s > 0 ? 1.4f : -1.48f, Y0, 0.4f, s > 0 ? 1.48f : -1.4f, Y0 + 2.2f, 2.5f);   // door, half open
+                      for (int k = 0; k < 4; k++) { float z = k < 2 ? -3.9f + k * 1.4f : 2.5f + (k - 2) * 1.4f; bx(c, M_IRON, false, false, s > 0 ? 1.4f : -1.42f, Y0, z - 0.08f, s > 0 ? 1.42f : -1.4f, Y0 + 2.5f, z + 0.08f); }
+                  }
+                  for (int e = -1; e <= 1; e += 2) {
+                      bx(c, paint, true, false, -1.4f, Y0, e * h, -0.7f, Y0 + 2.5f, e * (h - 0.15f));
+                      bx(c, paint, true, false, 0.7f, Y0, e * h, 1.4f, Y0 + 2.5f, e * (h - 0.15f));
+                      bx(c, paint, true, false, -0.7f, Y0 + 2.0f, e * h, 0.7f, Y0 + 2.5f, e * (h - 0.15f));
+                      step(c, e * h, e);
+                  }
+                  float sg = v % 2 == 0 ? 1f : -1f;                                                    // cargo inside
+                  bx(c, M_WOOD, true, false, sg * 0.45f, Y0, 2.2f, sg * 1.2f, Y0 + 0.9f, 3.3f);
+                  bx(c, M_WOOD, true, false, sg * 0.6f, Y0 + 0.9f, 2.4f, sg * 1.2f, Y0 + 1.6f, 3.1f);
+                  bx(c, M_BRASS, true, false, -sg * 1.2f, Y0, -3.4f, -sg * 0.4f, Y0 + 0.6f, -2.2f);    // hay bale
+                  bx(c, M_GRAY, true, false, sg * 0.5f, Y0, -1.6f, sg * 1.1f, Y0 + 0.7f, -1.2f);        // barrel
+                  bx(c, M_ROOF, true, true, -1.5f, Y0 + 2.5f, -h - 0.2f, 1.5f, Y0 + 2.7f, h + 0.2f);
+                  bx(c, M_IRON, false, true, -0.25f, Y0 + 2.7f, -h, 0.25f, Y0 + 2.8f, h);
+                  c.roofZ0 = -h; c.roofZ1 = h;
+                  return c;
+              }
+
+              Car buildCaboose() {
+                  Car c = new Car(); c.len = 6f; float h = 3f;
+                  bx(c, M_WOOD, true, false, -1.4f, 0.55f, -h, 1.4f, Y0, h);
+                  bx(c, M_IRON, false, false, -0.5f, 0.3f, -h + 0.3f, 0.5f, 0.55f, h - 0.3f);
+                  wheel(c, -1.9f, 0.7f, 0.6f, 0.14f); wheel(c, -1.0f, 0.7f, 0.6f, 0.14f); wheel(c, 1.0f, 0.7f, 0.6f, 0.14f); wheel(c, 1.9f, 0.7f, 0.6f, 0.14f);
+                  windowWall(c, 1.25f, 1.4f, -h, h, 3f, M_RED); windowWall(c, -1.4f, -1.25f, -h, h, 3f, M_RED);
+                  for (int e = -1; e <= 1; e += 2) {
+                      bx(c, M_RED, true, false, -1.4f, Y0, e * h, -0.7f, Y0 + 2.4f, e * (h - 0.15f));
+                      bx(c, M_RED, true, false, 0.7f, Y0, e * h, 1.4f, Y0 + 2.4f, e * (h - 0.15f));
+                      bx(c, M_RED, true, false, -0.7f, Y0 + 2.0f, e * h, 0.7f, Y0 + 2.4f, e * (h - 0.15f));
+                      step(c, e * h, e);
+                  }
+                  for (int s = -1; s <= 1; s += 2) {                                                   // bunks
+                      bx(c, M_SEAT, true, false, s * 0.75f, Y0, -2.6f, s * 1.25f, Y0 + 0.4f, -1.2f);
+                      bx(c, M_SEAT, true, false, s * 1.1f, Y0 + 0.4f, -2.6f, s * 1.25f, Y0 + 0.9f, -1.2f);
+                  }
+                  bx(c, M_IRON, true, false, -0.3f, Y0, 1.6f, 0.3f, Y0 + 0.9f, 2.2f);                 // stove
+                  bx(c, M_WOOD, true, false, 0.75f, Y0, 0.8f, 1.25f, Y0 + 0.7f, 1.6f);                // desk
+                  bx(c, M_ROOF, true, true, -1.55f, Y0 + 2.4f, -h - 0.25f, 1.55f, Y0 + 2.6f, h + 0.25f);
+                  bx(c, M_RED, false, true, -0.85f, Y0 + 2.6f, -0.85f, 0.85f, Y0 + 3.5f, 0.85f);      // cupola
+                  bx(c, M_IRON, false, true, -0.87f, Y0 + 2.9f, -0.55f, 0.87f, Y0 + 3.3f, 0.55f);
+                  bx(c, M_ROOF, false, true, -1.0f, Y0 + 3.5f, -1.0f, 1.0f, Y0 + 3.65f, 1.0f);
+                  bx(c, M_IRON, false, true, -0.1f, Y0 + 2.6f, 1.7f, 0.1f, Y0 + 3.2f, 1.9f);           // stove pipe
+                  bx(c, M_BRASS, false, true, -0.12f, Y0 + 2.25f, -0.1f, 0.12f, Y0 + 2.4f, 0.1f);
+                  c.roofZ0 = -h; c.roofZ1 = h;
+                  return c;
+              }
+
+              Model buildWheelModel(Car c) {
+                  ModelBuilder mb = new ModelBuilder(); mb.begin(); int n = 0;
+                  for (float[] w : c.wh) for (int s = -1; s <= 1; s += 2) {
+                      Node nd = mb.node(); nd.id = "w" + n; nd.translation.set(s * 0.97f, w[1], w[0]); n++;
+                      float hr = w[1] * 0.75f, th = w[2];
+                      MeshPartBuilder pb = mb.part("r" + n, GL20.GL_TRIANGLES, Usage.Position | Usage.Normal, tm[M_IRON]);
+                      pb.box(th, 2 * hr, 2 * hr);
+                      pb.setVertexTransform(m4.idt().rotate(Vector3.X, 45f)); pb.box(th, 2 * hr, 2 * hr); pb.setVertexTransform(null);
+                      MeshPartBuilder p2 = mb.part("b" + n, GL20.GL_TRIANGLES, Usage.Position | Usage.Normal, tm[M_BRASS]);
+                      p2.box(th + 0.04f, w[1] * 1.7f, 0.07f);
+                      MeshPartBuilder p3 = mb.part("h" + n, GL20.GL_TRIANGLES, Usage.Position | Usage.Normal, tm[M_RED]);
+                      p3.box(th + 0.06f, w[1] * 0.35f, w[1] * 0.35f);
+                  }
+                  return mb.end();
+              }
+
+              Model buildPerson(Color pants, Color shirt, Color hat) {
+                  Material[] em = { mat(pants, 0.9f), mat(shirt, 0.9f), mat(new Color(0.85f, 0.65f, 0.5f, 1f), 0.9f), mat(hat, 0.9f) };
+                  float[][] parts = {
+                      {0, -0.12f, 0.425f, 0f, 0.2f, 0.85f, 0.24f}, {0, 0.12f, 0.425f, 0f, 0.2f, 0.85f, 0.24f}, {0, 0f, 1.2f, 0f, 0.5f, 0.7f, 0.3f},
+                      {1, -0.33f, 1.18f, 0.05f, 0.14f, 0.62f, 0.16f}, {1, 0.33f, 1.18f, 0.05f, 0.14f, 0.62f, 0.16f},
+                      {2, 0f, 1.72f, 0f, 0.3f, 0.3f, 0.3f}, {3, 0f, 1.93f, 0f, 0.36f, 0.1f, 0.36f}, {3, 0f, 1.88f, 0.17f, 0.3f, 0.04f, 0.18f} };
+                  ModelBuilder mb = new ModelBuilder(); mb.begin();
+                  for (int m = 0; m < 4; m++) {
+                      MeshPartBuilder pb = mb.part("e" + m, GL20.GL_TRIANGLES, Usage.Position | Usage.Normal, em[m]);
+                      for (float[] p : parts) if ((int) p[0] == m) { pb.setVertexTransform(m4.setToTranslation(p[1], p[2], p[3])); pb.box(p[4], p[5], p[6]); }
+                      pb.setVertexTransform(null);
+                  }
+                  return mb.end();
+              }
+              void buildEngineer() {
+                  engModel = buildPerson(new Color(0.16f, 0.2f, 0.38f, 1f), new Color(0.6f, 0.55f, 0.45f, 1f), new Color(0.1f, 0.1f, 0.12f, 1f));
+                  engInst = new ModelInstance(engModel); engScene = new Scene(engInst); sm.addScene(engScene);
+                  guardModel = buildPerson(new Color(0.1f, 0.12f, 0.25f, 1f), new Color(0.14f, 0.17f, 0.32f, 1f), new Color(0.08f, 0.1f, 0.2f, 1f));
+                  guardInst = new ModelInstance(guardModel); guardScene = new Scene(guardInst); sm.addScene(guardScene);
+              }
+
               Model buildCarModel(Car c, boolean roof) {
                   ModelBuilder mb = new ModelBuilder(); mb.begin();
                   for (int m = 0; m < tm.length; m++) {
@@ -538,6 +652,11 @@ jobs:
               void finishCar(Car c) {
                   c.model = buildCarModel(c, false); c.inst = new ModelInstance(c.model); c.scene = new Scene(c.inst); sm.addScene(c.scene);
                   if (c.hasRoof) { c.roofModel = buildCarModel(c, true); c.roofInst = new ModelInstance(c.roofModel); c.roofScene = new Scene(c.roofInst); sm.addScene(c.roofScene); c.roofOn = true; }
+                  if (!c.wh.isEmpty()) {
+                      c.wheelModel = buildWheelModel(c); c.wheelInst = new ModelInstance(c.wheelModel); c.wheelScene = new Scene(c.wheelInst); sm.addScene(c.wheelScene);
+                      int n = c.wh.size() * 2; c.wn = new Node[n]; c.wr = new float[n];
+                      for (int i = 0; i < n; i++) { c.wn[i] = c.wheelInst.getNode("w" + i); c.wr[i] = c.wh.get(i / 2)[1]; }
+                  }
                   cars.add(c);
               }
 
@@ -559,31 +678,18 @@ jobs:
                   trackModel = mb.end(); sm.addScene(new Scene(new ModelInstance(trackModel)));
               }
 
-              void buildEngineer() {
-                  Material[] em = { mat(new Color(0.16f, 0.2f, 0.38f, 1f), 0.9f), mat(new Color(0.6f, 0.55f, 0.45f, 1f), 0.9f), mat(new Color(0.85f, 0.65f, 0.5f, 1f), 0.9f), mat(new Color(0.1f, 0.1f, 0.12f, 1f), 0.9f) };
-                  float[][] parts = {
-                      {0, -0.12f, 0.425f, 0f, 0.2f, 0.85f, 0.24f}, {0, 0.12f, 0.425f, 0f, 0.2f, 0.85f, 0.24f}, {0, 0f, 1.2f, 0f, 0.5f, 0.7f, 0.3f},
-                      {1, -0.33f, 1.18f, 0.05f, 0.14f, 0.62f, 0.16f}, {1, 0.33f, 1.18f, 0.05f, 0.14f, 0.62f, 0.16f},
-                      {2, 0f, 1.72f, 0f, 0.3f, 0.3f, 0.3f}, {3, 0f, 1.93f, 0f, 0.36f, 0.1f, 0.36f}, {3, 0f, 1.88f, 0.17f, 0.3f, 0.04f, 0.18f} };
-                  ModelBuilder mb = new ModelBuilder(); mb.begin();
-                  for (int m = 0; m < 4; m++) {
-                      MeshPartBuilder pb = mb.part("e" + m, GL20.GL_TRIANGLES, Usage.Position | Usage.Normal, em[m]);
-                      for (float[] p : parts) if ((int) p[0] == m) { pb.setVertexTransform(m4.setToTranslation(p[1], p[2], p[3])); pb.box(p[4], p[5], p[6]); }
-                      pb.setVertexTransform(null);
-                  }
-                  engModel = mb.end(); engInst = new ModelInstance(engModel); engScene = new Scene(engInst); sm.addScene(engScene);
-              }
-
               void buildTrain() {
                   tm = new Material[] { mat(new Color(0.5f, 0.12f, 0.1f, 1f), 0.8f), mat(new Color(0.52f, 0.36f, 0.2f, 1f), 0.9f), mat(new Color(0.07f, 0.07f, 0.08f, 1f), 0.7f),
                           mat(new Color(0.85f, 0.62f, 0.15f, 1f), 0.4f), mat(new Color(0.7f, 0.08f, 0.08f, 1f), 0.7f), mat(new Color(0.4f, 0.41f, 0.45f, 1f), 0.8f),
                           mat(new Color(0.1f, 0.09f, 0.09f, 1f), 1f), mat(new Color(0.12f, 0.38f, 0.22f, 1f), 1f), mat(new Color(0.78f, 0.74f, 0.6f, 1f), 0.9f),
-                          mat(new Color(0.08f, 0.28f, 0.17f, 1f), 0.6f), mat(new Color(0.14f, 0.2f, 0.42f, 1f), 0.8f) };
+                          mat(new Color(0.08f, 0.28f, 0.17f, 1f), 0.6f), mat(new Color(0.14f, 0.2f, 0.42f, 1f), 0.8f), mat(new Color(0.36f, 0.2f, 0.12f, 1f), 0.9f) };
                   buildTrack();
-                  loco = buildLoco();
-                  Car te = buildTender(), c1 = buildCoach(M_PAINT), c2 = buildCoach(M_BLUE);
-                  loco.off = 0f; te.off = 5f + GAP + 3f; c1.off = te.off + 3f + GAP + 4f; c2.off = c1.off + 8f + GAP;
-                  finishCar(loco); finishCar(te); finishCar(c1); finishCar(c2);
+                  loco = buildLoco(); loco.off = 0f; finishCar(loco);
+                  Car[] rest = { buildTender(), buildCoach(M_PAINT), buildCoach(M_BLUE), buildCoach(M_PAINT), buildCoach(M_BLUE), buildFlatbed(),
+                          buildBoxcar(0), buildBoxcar(1), buildBoxcar(2), buildBoxcar(3), buildCaboose() };
+                  Car prev = loco;
+                  for (Car c : rest) { c.off = prev.off + prev.len / 2 + GAP + c.len / 2; finishCar(c); prev = c; }
+                  caboose = prev;
                   buildEngineer();
                   placeCars();
               }
@@ -598,6 +704,11 @@ jobs:
                       c.vx = trainV * tx; c.vz = trainV * tz;
                       c.inst.transform.setToTranslation(c.x, 0f, c.z).rotate(Vector3.Y, c.yaw);
                       if (c.roofInst != null) c.roofInst.transform.set(c.inst.transform);
+                      if (c.wheelInst != null) {
+                          c.wheelInst.transform.set(c.inst.transform);
+                          for (int i = 0; i < c.wn.length; i++) c.wn[i].rotation.setFromAxis(1f, 0f, 0f, (trainS / c.wr[i]) * MathUtils.radiansToDegrees % 360f);
+                          c.wheelInst.calculateTransforms();
+                      }
                   }
               }
 
@@ -635,9 +746,9 @@ jobs:
                   camTarget.set(pos.x, pos.y + 1.4f, pos.z);
               }
               void teleport() {
-                  tele = (tele + 1) % 4;
-                  if (tele == 0) placeOnCar(loco, 0f, Y0, -4.0f); else if (tele == 1) placeOnCar(cars.get(1), 0f, Y0, 2.2f);
-                  else if (tele == 2) placeOnCar(cars.get(2), 0f, Y0, 0f); else placeOnCar(cars.get(3), 0f, Y0, 0f);
+                  int[] ids = {0, 1, 2, 6, 7, 11};
+                  tele = (tele + 1) % ids.length;
+                  placeOnCar(cars.get(ids[tele]), 0f, Y0, ids[tele] == 0 ? -4.0f : ids[tele] == 1 ? 2.2f : 0f);
               }
               void eject() {   // push the player out of train geometry that moved into them
                   for (float[] b : cb) if (ov(b)) {
@@ -680,6 +791,7 @@ jobs:
                       float tilt = -88f * Math.min(1f, engT / 0.7f);
                       engInst.transform.setToTranslation(engPos).rotate(Vector3.Y, engYaw).rotate(Vector3.X, tilt);
                   } else engInst.transform.set(loco.inst.transform).translate(0.85f, Y0, -3.1f);
+                  guardInst.transform.set(caboose.inst.transform).translate(-0.7f, Y0, 0.2f).rotate(Vector3.Y, 90f);
               }
 
               void updateRoofs() {
@@ -715,6 +827,14 @@ jobs:
               void D(String name, float x, float y, float z) {
                   Quaternion q = byName.get(name); if (q == null) return;
                   q.set(Vector3.Y, y); tq.set(Vector3.X, x); q.mul(tq); tq.set(Vector3.Z, z); q.mul(tq);
+              }
+
+              /** Upper arm: aim the arm like before, but use the shortest rotation so the mesh never twists along the bone. */
+              void armQ(String name, float sx, float swing, float drop) {
+                  Quaternion q = byName.get(name); if (q == null) return;
+                  q.set(Vector3.X, swing); tq.set(Vector3.Z, drop); q.mul(tq);
+                  av2.set(sx, 0f, 0f); q.transform(av2);
+                  av1.set(sx, 0f, 0f); q.setFromCross(av1, av2);
               }
 
               /** Applies model-space deltas on top of the rest pose, top-down (works regardless of bone local axes). */
@@ -834,7 +954,13 @@ jobs:
                   localYaw = yaw;
                   advanceTrain(dt);
                   if (frame != null) toWorld(frame);
-                  insideCar = inside ? frame : null;
+                  insideCar = inside && st != St.DRIVE ? frame : null;
+                  guardWarnT -= dt;
+                  if (hijacked && guardWarnT <= 0f) {
+                      lw(caboose, -0.7f, Y0, 0.2f, tmp);
+                      float gx = tmp.x - pos.x, gz = tmp.z - pos.z;
+                      if (gx * gx + gz * gz < 16f && Math.abs(pos.y - Y0) < 2f) { say("Guard: Hey! Get off my train, outlaw!"); guardWarnT = 10f; }
+                  }
                   jumpQ = false;
                   if (pos.y < -20) resetPlayer();
               }
@@ -910,8 +1036,8 @@ jobs:
                   D("SKEL Head", -lean * 0.7f, -P[TWIST] * 0.3f, -roll * 0.5f);
                   D("SKEL L Thigh", -P[THL], 0, 0); D("SKEL L Calf", P[KNL], 0, 0); D("SKEL L Foot", P[THL] - P[KNL], 0, 0);
                   D("SKEL R Thigh", -P[THR], 0, 0); D("SKEL R Calf", P[KNR], 0, 0); D("SKEL R Foot", P[THR] - P[KNR], 0, 0);
-                  D("SKEL L UpperArm", -P[ARL], 0, -P[DROP]); D("SKEL L Forearm", -P[ELL], 0, -P[INW]); D("SKEL L Hand", -P[ELL] * 0.15f, 0, 0);
-                  D("SKEL R UpperArm", -P[ARR], 0, P[DROP]);  D("SKEL R Forearm", -P[ELR], 0, P[INW]);  D("SKEL R Hand", -P[ELR] * 0.15f, 0, 0);
+                  armQ("SKEL L UpperArm", 1f, -P[ARL], -P[DROP]); D("SKEL L Forearm", -P[ELL], 0, 0);
+                  armQ("SKEL R UpperArm", -1f, -P[ARR], P[DROP]); D("SKEL R Forearm", -P[ELR], 0, 0);
 
                   ModelInstance mi = player.modelInstance;
                   mi.transform.setToTranslation(pos.x, pos.y + P[BOB] + vib, pos.z).rotate(Vector3.Y, yaw).scale(S, S, S);
@@ -921,12 +1047,16 @@ jobs:
               }
 
               void updateCam(float dt) {
-                  tmp.set(pos.x, pos.y + 1.4f, pos.z);
+                  boolean drv = st == St.DRIVE;
+                  if (drv) {
+                      tmp.set(pos.x + loco.sn * 4f, pos.y + 1.8f, pos.z + loco.cs * 4f);
+                      if (camPtr < 0) camYaw += angDiff(camYaw, loco.yaw) * (1f - (float) Math.exp(-2.5f * dt));
+                  } else tmp.set(pos.x, pos.y + 1.4f, pos.z);
                   camTarget.lerp(tmp, 1f - (float) Math.exp(-(frame != null ? 60f : 12f) * dt));
                   boolean ins = insideCar != null;
                   float kk = 1f - (float) Math.exp(-6f * dt);
-                  camD += ((ins ? 3.4f : camDist) - camD) * kk;
-                  camP += ((ins ? Math.max(camPitch, 50f) : camPitch) - camP) * kk;
+                  camD += ((drv ? 13f : ins ? 3.4f : camDist) - camD) * kk;
+                  camP += ((drv ? 30f : ins ? Math.max(camPitch, 50f) : camPitch) - camP) * kk;
                   float cyr = camYaw * MathUtils.degreesToRadians, cp = camP * MathUtils.degreesToRadians;
                   cam.position.set(camTarget.x - MathUtils.sin(cyr) * camD * MathUtils.cos(cp), camTarget.y + MathUtils.sin(cp) * camD,
                           camTarget.z - MathUtils.cos(cyr) * camD * MathUtils.cos(cp));
@@ -992,7 +1122,7 @@ jobs:
               }
 
               @Override public void dispose() {
-                  sm.dispose(); asset.dispose(); envModel.dispose(); trackModel.dispose(); engModel.dispose(); for (Car c : cars) { c.model.dispose(); if (c.roofModel != null) c.roofModel.dispose(); } grass.dispose(); batch.dispose(); shape.dispose(); font.dispose();
+                  sm.dispose(); asset.dispose(); envModel.dispose(); trackModel.dispose(); engModel.dispose(); guardModel.dispose(); for (Car c : cars) { if (c.wheelModel != null) c.wheelModel.dispose(); c.model.dispose(); if (c.roofModel != null) c.roofModel.dispose(); } grass.dispose(); batch.dispose(); shape.dispose(); font.dispose();
               }
           }
           G8_EOF
