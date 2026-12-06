@@ -206,7 +206,6 @@ jobs:
           import com.badlogic.gdx.graphics.g3d.model.Node;
           import com.badlogic.gdx.graphics.g3d.utils.MeshPartBuilder;
           import com.badlogic.gdx.graphics.g3d.utils.ModelBuilder;
-          import com.badlogic.gdx.graphics.g3d.utils.shapes.BoxShapeBuilder;
           import com.badlogic.gdx.graphics.glutils.ShapeRenderer;
           import com.badlogic.gdx.math.MathUtils;
           import com.badlogic.gdx.math.Matrix4;
@@ -365,7 +364,7 @@ jobs:
                   MeshPartBuilder gp = mb.part("ground", GL20.GL_TRIANGLES, attrs, gm);
                   gp.setUVRange(0, 0, 1250, 1250);
                   gp.setVertexTransform(new Matrix4().setToTranslation(0, -0.1f, 0));
-                  BoxShapeBuilder.build(gp, 5000f, 0.2f, 5000f);
+                  gp.box(5000f, 0.2f, 5000f);
                   gp.setVertexTransform(null);
                   Material[] ms = {mat(new Color(0.62f, 0.62f, 0.58f, 1), 0.9f), mat(new Color(0.75f, 0.6f, 0.38f, 1), 0.9f),
                           mat(new Color(0.55f, 0.28f, 0.2f, 1), 0.9f), mat(new Color(0.3f, 0.34f, 0.45f, 1), 0.9f)};
@@ -375,7 +374,7 @@ jobs:
                           float h = b[4] - b[1]; int cls = h < 1f ? 0 : h < 3f ? 1 : h < 8f ? 2 : 3;
                           if (cls != c) continue;
                           pb.setVertexTransform(new Matrix4().setToTranslation((b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2));
-                          BoxShapeBuilder.build(pb, b[3] - b[0], h, b[5] - b[2]);
+                          pb.box(b[3] - b[0], h, b[5] - b[2]);
                       }
                       pb.setVertexTransform(null);
                   }
