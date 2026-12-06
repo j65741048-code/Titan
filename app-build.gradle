@@ -1,0 +1,58 @@
+plugins { id 'com.android.application' }
+
+def gdxVersion  = '1.12.1'
+def gltfVersion = '2.2.1'
+// ---- custom APK name (change here) ----
+def apkName = 'Frontier-Move-Test'
+
+android {
+    namespace 'com.outlaw.movetest'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'com.outlaw.movetest'
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName '0.1'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    sourceSets { main { jniLibs.srcDirs = ['libs'] } }
+    packagingOptions { jniLibs { useLegacyPackaging = true } }
+    applicationVariants.all { variant ->
+        variant.outputs.all { outputFileName = "${apkName}-${variant.buildType.name}.apk" }
+    }
+}
+
+configurations { natives }
+
+dependencies {
+    implementation "com.badlogicgames.gdx:gdx:$gdxVersion"
+    implementation "com.badlogicgames.gdx:gdx-backend-android:$gdxVersion"
+    implementation "com.github.mgsx-dev.gdx-gltf:gltf:$gltfVersion"
+    natives "com.badlogicgames.gdx:gdx-platform:$gdxVersion:natives-armeabi-v7a"
+    natives "com.badlogicgames.gdx:gdx-platform:$gdxVersion:natives-arm64-v8a"
+    natives "com.badlogicgames.gdx:gdx-platform:$gdxVersion:natives-x86"
+    natives "com.badlogicgames.gdx:gdx-platform:$gdxVersion:natives-x86_64"
+}
+
+// Extract libGDX native .so files into app/libs/<abi>/
+tasks.register('copyAndroidNatives') {
+    doFirst {
+        ['armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64'].each { file("libs/$it").mkdirs() }
+        configurations.natives.copy().files.each { jar ->
+            def abi = null
+            ['armeabi-v7a', 'arm64-v8a', 'x86_64', 'x86'].each { a ->
+                if (abi == null && jar.name.endsWith("natives-${a}.jar")) abi = a
+            }
+            if (abi != null) {
+                copy { from zipTree(jar); into file("libs/$abi"); include '*.so' }
+            }
+        }
+    }
+}
+tasks.matching { it.name.startsWith('merge') && it.name.endsWith('JniLibFolders') }.configureEach {
+    dependsOn 'copyAndroidNatives'
+}
