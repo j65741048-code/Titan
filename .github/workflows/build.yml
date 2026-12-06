@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 env:
-  APK_NAME: Outlaw-Frontier      # <- custom APK file name (no spaces)
+  APK_NAME: RDR2-Mobile-Version      # <- custom APK file name (no spaces)
 
 # Everything the game needs (code, gradle, manifest, icon, model prep) is written by this file.
 # You only have to upload your Morgan .glb into the repo (anywhere), optionally an icon.png.
@@ -79,7 +79,7 @@ jobs:
           def gdxVersion  = '1.12.1'
           def gltfVersion = '2.2.1'
           // ---- custom APK name (change here) ----
-          def apkName = 'Outlaw-Frontier'
+          def apkName = 'RDR2-Mobile-Version'
 
           android {
               namespace 'com.outlaw.movetest'
@@ -161,7 +161,7 @@ jobs:
           mkdir -p "$(dirname 'app/src/main/res/values/strings.xml')"
           cat > 'app/src/main/res/values/strings.xml' <<'G6_EOF'
           <resources>
-              <string name="app_name">Outlaw Frontier</string>
+              <string name="app_name">RDR2 Mobile Version</string>
           </resources>
           G6_EOF
           mkdir -p "$(dirname 'app/src/main/java/com/outlaw/movetest/AndroidLauncher.java')"
@@ -235,7 +235,7 @@ jobs:
               static final float R = 0.32f, H = 1.75f, STEP = 0.45f, GRAV = -19f, JUMP_V = 6.4f;
               static final float WALK = 2.0f, RUN = 4.6f, SPRINT = 7.5f, CLIMB_SPEED = 1.9f, MAX_CLIMB = 20f;
               static final int MAX_BONES = 40;
-              static final float LIGHT = 1.0f, AMBIENT = 0.45f;
+              static final float LIGHT = 4.0f, FILL = 1.6f, AMBIENT = 0.0f;
 
               enum St { GROUND, AIR, CLIMB, MANTLE }
 
@@ -278,6 +278,9 @@ jobs:
                   DirectionalLightEx light = new DirectionalLightEx();
                   light.direction.set(-0.5f, -1f, -0.35f).nor(); light.color.set(Color.WHITE); light.intensity = LIGHT;
                   sm.environment.add(light);
+                  DirectionalLightEx fill = new DirectionalLightEx();
+                  fill.direction.set(0.6f, -0.35f, 0.5f).nor(); fill.color.set(0.8f, 0.85f, 1f, 1f); fill.intensity = FILL;
+                  sm.environment.add(fill);
                   sm.setAmbientLight(AMBIENT);
 
                   buildWorld();
@@ -639,17 +642,41 @@ jobs:
           cat > 'prep_glb.py' <<'G9_EOF'
           #!/usr/bin/env python3
           """Usage: prep_glb.py in.glb out.glb
-          Shrinks a rigged GLB's skin to body bones (SKEL ...) so it fits mobile shader limits.
-          Vertices weighted to dropped bones are re-assigned to their nearest kept ancestor.
+          Shrinks a rigged GLB's skin to the body bones (SKEL ...) so it fits mobile shader limits.
+           - node matrices are baked into clean translation/rotation/scale
+           - vertices weighted to dropped bones are re-assigned to their nearest kept ancestor
+           - inverse bind matrices of the kept bones are rebuilt from the rest pose (so rest pose is unchanged)
           Pure standard library. Unskinned GLBs are copied unchanged."""
-          import struct, json, re, sys, shutil
-
+          import struct, json, re, sys, shutil, math, os
+          sys.setrecursionlimit(10000)
           src, dst = sys.argv[1], sys.argv[2]
           f = open(src, 'rb').read()
           clen, _ = struct.unpack('<II', f[12:20]); j = json.loads(f[20:20 + clen])
           off = 20 + clen; blen, _ = struct.unpack('<II', f[off:off + 8]); bin_ = bytearray(f[off + 8:off + 8 + blen])
           if not j.get('skins'):
               shutil.copyfile(src, dst); print('no skin, copied'); sys.exit(0)
+
+          def decompose(m):
+              c = [m[0:3], m[4:7], m[8:11]]; t = m[12:15]
+              s = [math.sqrt(sum(x * x for x in col)) for col in c]
+              det = (c[0][0] * (c[1][1] * c[2][2] - c[2][1] * c[1][2]) - c[1][0] * (c[0][1] * c[2][2] - c[2][1] * c[0][2]) + c[2][0] * (c[0][1] * c[1][2] - c[1][1] * c[0][2]))
+              if det < 0: s[0] = -s[0]
+              r = [[c[k][i] / s[k] for k in range(3)] for i in range(3)]
+              tr = r[0][0] + r[1][1] + r[2][2]
+              if tr > 0:
+                  S = math.sqrt(tr + 1) * 2; w = S / 4; x = (r[2][1] - r[1][2]) / S; y = (r[0][2] - r[2][0]) / S; z = (r[1][0] - r[0][1]) / S
+              elif r[0][0] > r[1][1] and r[0][0] > r[2][2]:
+                  S = math.sqrt(1 + r[0][0] - r[1][1] - r[2][2]) * 2; w = (r[2][1] - r[1][2]) / S; x = S / 4; y = (r[0][1] + r[1][0]) / S; z = (r[0][2] + r[2][0]) / S
+              elif r[1][1] > r[2][2]:
+                  S = math.sqrt(1 + r[1][1] - r[0][0] - r[2][2]) * 2; w = (r[0][2] - r[2][0]) / S; x = (r[0][1] + r[1][0]) / S; y = S / 4; z = (r[1][2] + r[2][1]) / S
+              else:
+                  S = math.sqrt(1 + r[2][2] - r[0][0] - r[1][1]) * 2; w = (r[1][0] - r[0][1]) / S; x = (r[0][2] + r[2][0]) / S; y = (r[1][2] + r[2][1]) / S; z = S / 4
+              return t, [x, y, z, w], s
+
+          for n in j['nodes']:
+              if 'matrix' in n:
+                  t, q, sc = decompose(n.pop('matrix'))
+                  n['translation'] = t; n['rotation'] = q; n['scale'] = sc
 
           nodes = j['nodes']; parent = {}
           for i, n in enumerate(nodes):
@@ -658,7 +685,7 @@ jobs:
           name = lambda i: nodes[i].get('name', '')
           def ok(n): return (n.startswith('SKEL ') or n.startswith('root')) and 'Finger' not in n and '_end' not in n
           keep = [i for i in joints if ok(name(i))]
-          if len(keep) < 5:   # unknown rig: keep everything
+          if len(keep) < 5:
               shutil.copyfile(src, dst); print('unknown rig, copied'); sys.exit(0)
           ks = set(keep); idx = {n: k for k, n in enumerate(keep)}
           def nearest(i):
@@ -667,19 +694,42 @@ jobs:
           o2n = [idx[nearest(n)] for n in joints]
 
           fmt = {5121: ('B', 1), 5123: ('H', 2)}
+          done = set()
           for m in j['meshes']:
               for p in m['primitives']:
                   a = j['accessors'][p['attributes']['JOINTS_0']]; bv = j['bufferViews'][a['bufferView']]
                   ch, sz = fmt[a['componentType']]
                   stride = bv.get('byteStride') or 4 * sz; o = bv.get('byteOffset', 0) + a.get('byteOffset', 0)
+                  if (o, a['count']) in done: continue
+                  done.add((o, a['count']))
                   for v in range(a['count']):
                       q = o + v * stride
                       vals = struct.unpack_from('<4' + ch, bin_, q)
                       struct.pack_into('<4' + ch, bin_, q, *[o2n[x] for x in vals])
 
-          a = j['accessors'][sk['inverseBindMatrices']]; bv = j['bufferViews'][a['bufferView']]
-          o = bv.get('byteOffset', 0) + a.get('byteOffset', 0)
-          new = b''.join(bytes(bin_[o + joints.index(n) * 64:o + joints.index(n) * 64 + 64]) for n in keep)
+          # rest-pose global matrices -> inverse bind matrices
+          def trs(n):
+              t = n.get('translation', [0, 0, 0]); x, y, z, w = n.get('rotation', [0, 0, 0, 1]); s = n.get('scale', [1, 1, 1])
+              r = [[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)], [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)], [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]]
+              return [[r[i][0] * s[0], r[i][1] * s[1], r[i][2] * s[2], t[i]] for i in range(3)] + [[0, 0, 0, 1]]
+          def mm(a, b): return [[sum(a[i][k] * b[k][c] for k in range(4)) for c in range(4)] for i in range(4)]
+          def inv(m):
+              a = [row[:] + [1.0 if i == k else 0.0 for k in range(4)] for i, row in enumerate(m)]
+              for c in range(4):
+                  p = max(range(c, 4), key=lambda r: abs(a[r][c])); a[c], a[p] = a[p], a[c]
+                  d = a[c][c]; a[c] = [v / d for v in a[c]]
+                  for r in range(4):
+                      if r != c:
+                          fct = a[r][c]; a[r] = [v - fct * w for v, w in zip(a[r], a[c])]
+              return [row[4:] for row in a]
+          G = {}
+          def glob(i):
+              if i not in G:
+                  m = trs(nodes[i]); G[i] = mm(glob(parent[i]), m) if i in parent else m
+              return G[i]
+          new = b''
+          for nid in keep:
+              m = inv(glob(nid)); new += struct.pack('<16f', *[m[r][c] for c in range(4) for r in range(4)])
           while len(bin_) % 4: bin_.append(0)
           start = len(bin_); bin_ += new
           j['bufferViews'].append({'buffer': 0, 'byteOffset': start, 'byteLength': len(new)})
