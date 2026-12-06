@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
 
 env:
-  APK_NAME: Frontier-Move-Test      # <- custom APK file name (no spaces)
+  APK_NAME: Outlaw-Frontier      # <- custom APK file name (no spaces)
 
 # Everything the game needs (code, gradle, manifest, icon, model prep) is written by this file.
 # You only have to upload your Morgan .glb into the repo (anywhere), optionally an icon.png.
@@ -79,7 +79,7 @@ jobs:
           def gdxVersion  = '1.12.1'
           def gltfVersion = '2.2.1'
           // ---- custom APK name (change here) ----
-          def apkName = 'Frontier-Move-Test'
+          def apkName = 'Outlaw-Frontier'
 
           android {
               namespace 'com.outlaw.movetest'
@@ -161,7 +161,7 @@ jobs:
           mkdir -p "$(dirname 'app/src/main/res/values/strings.xml')"
           cat > 'app/src/main/res/values/strings.xml' <<'G6_EOF'
           <resources>
-              <string name="app_name">Frontier Move Test</string>
+              <string name="app_name">Outlaw Frontier</string>
           </resources>
           G6_EOF
           mkdir -p "$(dirname 'app/src/main/java/com/outlaw/movetest/AndroidLauncher.java')"
@@ -235,7 +235,7 @@ jobs:
               static final float R = 0.32f, H = 1.75f, STEP = 0.45f, GRAV = -19f, JUMP_V = 6.4f;
               static final float WALK = 2.0f, RUN = 4.6f, SPRINT = 7.5f, CLIMB_SPEED = 1.9f, MAX_CLIMB = 20f;
               static final int MAX_BONES = 40;
-              static final float LIGHT = 3.0f, AMBIENT = 1.0f;
+              static final float LIGHT = 1.0f, AMBIENT = 0.45f;
 
               enum St { GROUND, AIR, CLIMB, MANTLE }
 
@@ -291,7 +291,8 @@ jobs:
                               if (hb == 0) jumpQ = true; else if (hb == 1) climbHeld = true; else if (hb == 2) sprint = !sprint; else resetPlayer();
                               return true;
                           }
-                          if (x < Gdx.graphics.getWidth() * 0.5f && joyPtr < 0) { joyPtr = p; joyCx = x; joyCy = fy; jx = jy = 0; return true; }
+                          float jdx = x - joyCx, jdy = fy - joyCy, jr = Gdx.graphics.getHeight() * 0.14f * 1.7f;
+                          if (joyPtr < 0 && jdx * jdx + jdy * jdy <= jr * jr) { joyPtr = p; touchDragged(x, y, p); return true; }
                           if (camPtr < 0) { camPtr = p; lastX = x; lastY = y; }
                           return true;
                       }
@@ -304,7 +305,7 @@ jobs:
                       }
                       @Override public boolean touchDragged(int x, int y, int p) {
                           if (p == joyPtr) {
-                              float maxR = Gdx.graphics.getHeight() * 0.12f;
+                              float maxR = Gdx.graphics.getHeight() * 0.14f;
                               float dx = (x - joyCx) / maxR, dy = (Gdx.graphics.getHeight() - y - joyCy) / maxR;
                               float l = (float) Math.sqrt(dx * dx + dy * dy);
                               if (l > 1f) { dx /= l; dy /= l; l = 1f; }
@@ -600,10 +601,9 @@ jobs:
                   Gdx.gl.glDisable(GL20.GL_DEPTH_TEST); Gdx.gl.glEnable(GL20.GL_BLEND); Gdx.gl.glBlendFunc(GL20.GL_SRC_ALPHA, GL20.GL_ONE_MINUS_SRC_ALPHA);
                   float h = Gdx.graphics.getHeight();
                   shape.begin(ShapeRenderer.ShapeType.Filled);
-                  if (joyPtr >= 0) {
-                      float mr = h * 0.12f; shape.setColor(1, 1, 1, 0.18f); shape.circle(joyCx, joyCy, mr, 32);
-                      shape.setColor(1, 1, 1, 0.45f); shape.circle(joyCx + jx * mr, joyCy + jy * mr, mr * 0.45f, 24);
-                  }
+                  float mr = h * 0.14f;   // joystick is always visible
+                  shape.setColor(1, 1, 1, 0.16f); shape.circle(joyCx, joyCy, mr, 40);
+                  shape.setColor(1, 1, 1, 0.38f); shape.circle(joyCx + jx * mr, joyCy + jy * mr, mr * 0.42f, 28);
                   for (int i = 0; i < 4; i++) {
                       boolean on = btnPtr[i] >= 0 || (i == 2 && sprint);
                       shape.setColor(on ? 1f : 0.1f, on ? 0.7f : 0.1f, 0.1f, on ? 0.6f : 0.4f); shape.circle(btn[i][0], btn[i][1], btn[i][2], 32);
@@ -623,6 +623,7 @@ jobs:
                   batch.getProjectionMatrix().setToOrtho2D(0, 0, w, h);
                   font.getData().setScale(Math.max(1f, h / 540f));
                   float u = h;
+                  joyCx = 0.28f * h; joyCy = 0.3f * h;
                   btn[0][0] = w - 0.2f * u; btn[0][1] = 0.22f * u; btn[0][2] = 0.11f * u;
                   btn[1][0] = w - 0.45f * u; btn[1][1] = 0.14f * u; btn[1][2] = 0.085f * u;
                   btn[2][0] = w - 0.12f * u; btn[2][1] = 0.52f * u; btn[2][2] = 0.085f * u;
