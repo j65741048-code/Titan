@@ -1,1 +1,765 @@
+name: Build APK
 
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+env:
+  APK_NAME: Frontier-Move-Test      # <- custom APK file name (no spaces)
+
+# Everything the game needs (code, gradle, manifest, icon, model prep) is written by this file.
+# You only have to upload your Morgan .glb into the repo (anywhere), optionally an icon.png.
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start log
+        run: |
+          echo "=== build started $(date -u) ===" > build-log.txt
+          ls -la >> build-log.txt
+
+      - name: Set up Java 17
+        id: java
+        continue-on-error: true
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Create game + build debug APK
+        id: build
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p game && cd game
+          {
+          echo "setup-java: ${{ steps.java.outcome }}"
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          java -version 2>&1 || true
+          echo "== writing project files =="
+          mkdir -p "$(dirname 'settings.gradle')"
+          cat > 'settings.gradle' <<'G1_EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.PREFER_SETTINGS)
+              repositories {
+                  google()
+                  mavenCentral()
+                  maven { url 'https://jitpack.io' }
+              }
+          }
+          rootProject.name = 'FrontierMoveTest'
+          include ':app'
+          G1_EOF
+          mkdir -p "$(dirname 'build.gradle')"
+          cat > 'build.gradle' <<'G2_EOF'
+          plugins {
+              id 'com.android.application' version '8.2.2' apply false
+          }
+          G2_EOF
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'G3_EOF'
+          org.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8
+          android.useAndroidX=false
+          android.nonTransitiveRClass=true
+          G3_EOF
+          mkdir -p "$(dirname 'app/build.gradle')"
+          cat > 'app/build.gradle' <<'G4_EOF'
+          plugins { id 'com.android.application' }
+
+          def gdxVersion  = '1.12.1'
+          def gltfVersion = '2.2.1'
+          // ---- custom APK name (change here) ----
+          def apkName = 'Frontier-Move-Test'
+
+          android {
+              namespace 'com.outlaw.movetest'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.outlaw.movetest'
+                  minSdk 24
+                  targetSdk 34
+                  versionCode 1
+                  versionName '0.1'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              sourceSets { main { jniLibs.srcDirs = ['libs'] } }
+              packagingOptions { jniLibs { useLegacyPackaging = true } }
+              applicationVariants.all { variant ->
+                  variant.outputs.all { outputFileName = "${apkName}-${variant.buildType.name}.apk" }
+              }
+          }
+
+          configurations { natives }
+
+          dependencies {
+              implementation "com.badlogicgames.gdx:gdx:$gdxVersion"
+              implementation "com.badlogicgames.gdx:gdx-backend-android:$gdxVersion"
+              implementation "com.github.mgsx-dev.gdx-gltf:gltf:$gltfVersion"
+              natives "com.badlogicgames.gdx:gdx-platform:$gdxVersion:natives-armeabi-v7a"
+              natives "com.badlogicgames.gdx:gdx-platform:$gdxVersion:natives-arm64-v8a"
+              natives "com.badlogicgames.gdx:gdx-platform:$gdxVersion:natives-x86"
+              natives "com.badlogicgames.gdx:gdx-platform:$gdxVersion:natives-x86_64"
+          }
+
+          // Extract libGDX native .so files into app/libs/<abi>/
+          tasks.register('copyAndroidNatives') {
+              doFirst {
+                  ['armeabi-v7a', 'arm64-v8a', 'x86', 'x86_64'].each { file("libs/$it").mkdirs() }
+                  configurations.natives.copy().files.each { jar ->
+                      def abi = null
+                      ['armeabi-v7a', 'arm64-v8a', 'x86_64', 'x86'].each { a ->
+                          if (abi == null && jar.name.endsWith("natives-${a}.jar")) abi = a
+                      }
+                      if (abi != null) {
+                          copy { from zipTree(jar); into file("libs/$abi"); include '*.so' }
+                      }
+                  }
+              }
+          }
+          tasks.matching { it.name.startsWith('merge') && it.name.endsWith('JniLibFolders') }.configureEach {
+              dependsOn 'copyAndroidNatives'
+          }
+          G4_EOF
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'G5_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-feature android:glEsVersion="0x00020000" android:required="true" />
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:label="@string/app_name"
+                  android:hardwareAccelerated="true"
+                  android:largeHeap="true"
+                  android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+                  <activity
+                      android:name=".AndroidLauncher"
+                      android:exported="true"
+                      android:screenOrientation="sensorLandscape"
+                      android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          G5_EOF
+          mkdir -p "$(dirname 'app/src/main/res/values/strings.xml')"
+          cat > 'app/src/main/res/values/strings.xml' <<'G6_EOF'
+          <resources>
+              <string name="app_name">Frontier Move Test</string>
+          </resources>
+          G6_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/outlaw/movetest/AndroidLauncher.java')"
+          cat > 'app/src/main/java/com/outlaw/movetest/AndroidLauncher.java' <<'G7_EOF'
+          package com.outlaw.movetest;
+
+          import android.os.Bundle;
+          import com.badlogic.gdx.backends.android.AndroidApplication;
+          import com.badlogic.gdx.backends.android.AndroidApplicationConfiguration;
+
+          public class AndroidLauncher extends AndroidApplication {
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  AndroidApplicationConfiguration cfg = new AndroidApplicationConfiguration();
+                  cfg.useImmersiveMode = true;
+                  cfg.useWakelock = true;
+                  cfg.depth = 24;
+                  initialize(new MoveGame(), cfg);
+              }
+          }
+          G7_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/outlaw/movetest/MoveGame.java')"
+          cat > 'app/src/main/java/com/outlaw/movetest/MoveGame.java' <<'G8_EOF'
+          package com.outlaw.movetest;
+
+          import com.badlogic.gdx.ApplicationAdapter;
+          import com.badlogic.gdx.Gdx;
+          import com.badlogic.gdx.InputAdapter;
+          import com.badlogic.gdx.graphics.Color;
+          import com.badlogic.gdx.graphics.GL20;
+          import com.badlogic.gdx.graphics.PerspectiveCamera;
+          import com.badlogic.gdx.graphics.Pixmap;
+          import com.badlogic.gdx.graphics.Texture;
+          import com.badlogic.gdx.graphics.VertexAttributes.Usage;
+          import com.badlogic.gdx.graphics.g2d.BitmapFont;
+          import com.badlogic.gdx.graphics.g2d.GlyphLayout;
+          import com.badlogic.gdx.graphics.g2d.SpriteBatch;
+          import com.badlogic.gdx.graphics.g3d.Material;
+          import com.badlogic.gdx.graphics.g3d.Model;
+          import com.badlogic.gdx.graphics.g3d.ModelInstance;
+          import com.badlogic.gdx.graphics.g3d.model.Node;
+          import com.badlogic.gdx.graphics.g3d.utils.MeshPartBuilder;
+          import com.badlogic.gdx.graphics.g3d.utils.ModelBuilder;
+          import com.badlogic.gdx.graphics.g3d.utils.shapes.BoxShapeBuilder;
+          import com.badlogic.gdx.graphics.glutils.ShapeRenderer;
+          import com.badlogic.gdx.math.MathUtils;
+          import com.badlogic.gdx.math.Matrix4;
+          import com.badlogic.gdx.math.Quaternion;
+          import com.badlogic.gdx.math.Vector3;
+          import com.badlogic.gdx.utils.Array;
+          import com.badlogic.gdx.utils.ObjectMap;
+          import com.badlogic.gdx.utils.ScreenUtils;
+
+          import net.mgsx.gltf.loaders.glb.GLBLoader;
+          import net.mgsx.gltf.scene3d.attributes.PBRColorAttribute;
+          import net.mgsx.gltf.scene3d.attributes.PBRFloatAttribute;
+          import net.mgsx.gltf.scene3d.attributes.PBRTextureAttribute;
+          import net.mgsx.gltf.scene3d.lights.DirectionalLightEx;
+          import net.mgsx.gltf.scene3d.scene.Scene;
+          import net.mgsx.gltf.scene3d.scene.SceneAsset;
+          import net.mgsx.gltf.scene3d.scene.SceneManager;
+
+          import java.util.ArrayList;
+          import java.util.Random;
+
+          /** Third-person movement test: run / sprint / jump / wall-climb / mantle, procedural bone animation. */
+          public class MoveGame extends ApplicationAdapter {
+              // ---- tuning ----
+              static final float MODEL_HEIGHT_UNITS = 3.72f;          // height of the GLB in its own units
+              static final float S = 1.8f / MODEL_HEIGHT_UNITS;       // scale to ~1.8 m
+              static final float R = 0.32f, H = 1.75f, STEP = 0.45f, GRAV = -19f, JUMP_V = 6.4f;
+              static final float WALK = 2.0f, RUN = 4.6f, SPRINT = 7.5f, CLIMB_SPEED = 1.9f, MAX_CLIMB = 20f;
+              static final int MAX_BONES = 40;
+              static final float LIGHT = 3.0f, AMBIENT = 1.0f;
+
+              enum St { GROUND, AIR, CLIMB, MANTLE }
+
+              SceneManager sm; PerspectiveCamera cam; SceneAsset asset; Scene player; Model envModel; Texture grass;
+              SpriteBatch batch; ShapeRenderer shape; BitmapFont font; GlyphLayout layout = new GlyphLayout();
+              final ArrayList<float[]> boxes = new ArrayList<float[]>();
+
+              // player state
+              St st = St.AIR;
+              final Vector3 pos = new Vector3(0, 0.5f, -2f), vel = new Vector3(), camTarget = new Vector3(), tmp = new Vector3();
+              float yaw, hSpeed, camYaw, camPitch = 18f, camDist = 5.2f, t, phase, climbPhase, landT, mantleT, wallTime, climbCool, coyote;
+              float[] wall, hit; int wallAxis, hitAxis; float wallSign, hitSign;
+              float mx0, my0, mz0, mx1, my1, mz1;
+              boolean onGround, sprint, climbHeld, jumpQ;
+
+              // input
+              int joyPtr = -1, camPtr = -1; float joyCx, joyCy, jx, jy, lastX, lastY;
+              final int[] btnPtr = {-1, -1, -1, -1};
+              final float[][] btn = new float[4][3]; // cx, cy, r  : 0 jump, 1 climb, 2 sprint, 3 reset
+              final String[] btnLabel = {"JUMP", "CLIMB", "SPRINT", "RST"};
+
+              // animation
+              static final int THL = 0, THR = 1, KNL = 2, KNR = 3, ARL = 4, ARR = 5, ELL = 6, ELR = 7, DROP = 8, LEAN = 9, TWIST = 10, BOB = 11, NP = 12;
+              final float[] P = new float[NP], Tg = new float[NP];
+              final ObjectMap<String, Quaternion> byName = new ObjectMap<String, Quaternion>();
+              final ObjectMap<Node, Quaternion> deltaByNode = new ObjectMap<Node, Quaternion>();
+              final ObjectMap<Node, Quaternion> restRot = new ObjectMap<Node, Quaternion>();
+              final Quaternion[] gs = new Quaternion[160];
+              final Quaternion tq = new Quaternion();
+              final Matrix4 m4 = new Matrix4();
+              String status = "";
+
+              @Override public void create() {
+                  for (int i = 0; i < gs.length; i++) gs[i] = new Quaternion();
+                  batch = new SpriteBatch(); shape = new ShapeRenderer(); font = new BitmapFont();
+                  sm = new SceneManager(MAX_BONES);
+                  cam = new PerspectiveCamera(65f, Gdx.graphics.getWidth(), Gdx.graphics.getHeight());
+                  cam.near = 0.2f; cam.far = 3000f;
+                  sm.setCamera(cam);
+                  DirectionalLightEx light = new DirectionalLightEx();
+                  light.direction.set(-0.5f, -1f, -0.35f).nor(); light.color.set(Color.WHITE); light.intensity = LIGHT;
+                  sm.environment.add(light);
+                  sm.setAmbientLight(AMBIENT);
+
+                  buildWorld();
+                  loadPlayer();
+                  resize(Gdx.graphics.getWidth(), Gdx.graphics.getHeight());
+                  Gdx.input.setInputProcessor(new InputAdapter() {
+                      @Override public boolean touchDown(int x, int y, int p, int b) {
+                          float fy = Gdx.graphics.getHeight() - y; int hb = btnAt(x, fy);
+                          if (hb >= 0) {
+                              btnPtr[hb] = p;
+                              if (hb == 0) jumpQ = true; else if (hb == 1) climbHeld = true; else if (hb == 2) sprint = !sprint; else resetPlayer();
+                              return true;
+                          }
+                          if (x < Gdx.graphics.getWidth() * 0.5f && joyPtr < 0) { joyPtr = p; joyCx = x; joyCy = fy; jx = jy = 0; return true; }
+                          if (camPtr < 0) { camPtr = p; lastX = x; lastY = y; }
+                          return true;
+                      }
+                      @Override public boolean touchUp(int x, int y, int p, int b) {
+                          if (p == joyPtr) { joyPtr = -1; jx = jy = 0; }
+                          if (p == camPtr) camPtr = -1;
+                          if (p == btnPtr[1]) climbHeld = false;
+                          for (int i = 0; i < 4; i++) if (btnPtr[i] == p) btnPtr[i] = -1;
+                          return true;
+                      }
+                      @Override public boolean touchDragged(int x, int y, int p) {
+                          if (p == joyPtr) {
+                              float maxR = Gdx.graphics.getHeight() * 0.12f;
+                              float dx = (x - joyCx) / maxR, dy = (Gdx.graphics.getHeight() - y - joyCy) / maxR;
+                              float l = (float) Math.sqrt(dx * dx + dy * dy);
+                              if (l > 1f) { dx /= l; dy /= l; l = 1f; }
+                              if (l < 0.12f) { dx = 0; dy = 0; }
+                              jx = dx; jy = dy;
+                          } else if (p == camPtr) {
+                              camYaw -= (x - lastX) * 0.25f;
+                              camPitch = MathUtils.clamp(camPitch + (y - lastY) * 0.2f, -5f, 75f);
+                              lastX = x; lastY = y;
+                          }
+                          return true;
+                      }
+                  });
+              }
+
+              // ------------------------------------------------------------------ world
+              void addBox(float cx, float y0, float cz, float w, float h, float d) {
+                  boxes.add(new float[]{cx - w / 2, y0, cz - d / 2, cx + w / 2, y0 + h, cz + d / 2});
+              }
+
+              Material mat(Color c, float rough) {
+                  return new Material(PBRColorAttribute.createBaseColorFactor(c), PBRFloatAttribute.createMetallic(0f), PBRFloatAttribute.createRoughness(rough));
+              }
+
+              void buildWorld() {
+                  // hand-placed test course (spawn is at 0,0 facing +Z)
+                  float[] hurdle = {0.3f, 0.6f, 0.9f, 1.1f};
+                  for (int i = 0; i < 4; i++) addBox(-6, 0, 8 + i * 4, 4, hurdle[i], 1);       // jump hurdles
+                  for (int i = 0; i < 10; i++) addBox(8, 0, 8 + i * 2.4f, 4, 0.4f * (i + 1), 2.4f); // staircase
+                  float[] wallH = {3, 6, 10, 18};
+                  for (int i = 0; i < 4; i++) addBox(-14 + i * 9, 0, 40, 6, wallH[i], 2);        // climb walls
+                  addBox(0, 3, -14, 5, 0.6f, 5); addBox(10, 6, -14, 5, 0.6f, 5); addBox(20, 9, -14, 5, 0.6f, 5); // floating ledges
+                  addBox(-24, 0, 14, 8, 7, 8);                                                    // big block
+                  // random parts
+                  Random rnd = new Random(7);
+                  for (int i = 0; i < 70; i++) {
+                      float ang = rnd.nextFloat() * MathUtils.PI2, dist = 25 + rnd.nextFloat() * 150;
+                      float w = 1.5f + rnd.nextFloat() * 9, d = 1.5f + rnd.nextFloat() * 9;
+                      float h = rnd.nextFloat() < 0.35f ? 0.3f + rnd.nextFloat() * 1.2f : 1.5f + rnd.nextFloat() * 10;
+                      addBox(MathUtils.cos(ang) * dist, 0, MathUtils.sin(ang) * dist, w, h, d);
+                  }
+                  // grass texture
+                  Pixmap pm = new Pixmap(256, 256, Pixmap.Format.RGBA8888);
+                  Random r2 = new Random(3);
+                  for (int y = 0; y < 256; y++) for (int x = 0; x < 256; x++) {
+                      float n = 0.75f + r2.nextFloat() * 0.25f;
+                      pm.setColor(0.18f * n, 0.45f * n, 0.12f * n, 1f); pm.drawPixel(x, y);
+                  }
+                  grass = new Texture(pm, Pixmap.Format.RGBA8888, true); pm.dispose();
+                  grass.setFilter(Texture.TextureFilter.MipMapLinearLinear, Texture.TextureFilter.Linear);
+                  grass.setWrap(Texture.TextureWrap.Repeat, Texture.TextureWrap.Repeat);
+
+                  long attrs = Usage.Position | Usage.Normal | Usage.TextureCoordinates;
+                  ModelBuilder mb = new ModelBuilder(); mb.begin();
+                  Material gm = new Material(new PBRTextureAttribute(PBRTextureAttribute.BaseColorTexture, grass),
+                          PBRColorAttribute.createBaseColorFactor(Color.WHITE), PBRFloatAttribute.createMetallic(0f), PBRFloatAttribute.createRoughness(1f));
+                  MeshPartBuilder gp = mb.part("ground", GL20.GL_TRIANGLES, attrs, gm);
+                  gp.setUVRange(0, 0, 1250, 1250);
+                  gp.setVertexTransform(new Matrix4().setToTranslation(0, -0.1f, 0));
+                  BoxShapeBuilder.build(gp, 5000f, 0.2f, 5000f);
+                  gp.setVertexTransform(null);
+                  Material[] ms = {mat(new Color(0.62f, 0.62f, 0.58f, 1), 0.9f), mat(new Color(0.75f, 0.6f, 0.38f, 1), 0.9f),
+                          mat(new Color(0.55f, 0.28f, 0.2f, 1), 0.9f), mat(new Color(0.3f, 0.34f, 0.45f, 1), 0.9f)};
+                  for (int c = 0; c < 4; c++) {
+                      MeshPartBuilder pb = mb.part("boxes" + c, GL20.GL_TRIANGLES, Usage.Position | Usage.Normal, ms[c]);
+                      for (float[] b : boxes) {
+                          float h = b[4] - b[1]; int cls = h < 1f ? 0 : h < 3f ? 1 : h < 8f ? 2 : 3;
+                          if (cls != c) continue;
+                          pb.setVertexTransform(new Matrix4().setToTranslation((b[0] + b[3]) / 2, (b[1] + b[4]) / 2, (b[2] + b[5]) / 2));
+                          BoxShapeBuilder.build(pb, b[3] - b[0], h, b[5] - b[2]);
+                      }
+                      pb.setVertexTransform(null);
+                  }
+                  envModel = mb.end();
+                  sm.addScene(new Scene(new ModelInstance(envModel)));
+              }
+
+              // ------------------------------------------------------------------ player model + rig
+              static String base(String id) { return id == null ? "" : id.replaceAll("_\\d+$", ""); }
+
+              void loadPlayer() {
+                  asset = new GLBLoader().load(Gdx.files.internal("player.glb"));
+                  player = new Scene(asset.scene);
+                  sm.addScene(player);
+                  String[] bones = {"SKEL Pelvis", "SKEL Spine1", "SKEL Spine3", "SKEL Spine5", "SKEL Head",
+                          "SKEL L Thigh", "SKEL L Calf", "SKEL L Foot", "SKEL R Thigh", "SKEL R Calf", "SKEL R Foot",
+                          "SKEL L UpperArm", "SKEL L Forearm", "SKEL L Hand", "SKEL R UpperArm", "SKEL R Forearm", "SKEL R Hand"};
+                  for (String b : bones) byName.put(b, new Quaternion());
+                  for (Node n : player.modelInstance.nodes) collect(n);
+                  player.modelInstance.calculateTransforms();
+                  status = "bones " + deltaByNode.size + "/" + bones.length;
+              }
+
+              void collect(Node n) {
+                  restRot.put(n, new Quaternion(n.rotation));
+                  Quaternion q = byName.get(base(n.id));
+                  if (q != null) deltaByNode.put(n, q);
+                  for (Node c : n.getChildren()) collect(c);
+              }
+
+              void D(String name, float x, float y, float z) {
+                  Quaternion q = byName.get(name); if (q == null) return;
+                  q.set(Vector3.Y, y); tq.set(Vector3.X, x); q.mul(tq); tq.set(Vector3.Z, z); q.mul(tq);
+              }
+
+              /** Applies model-space deltas on top of the rest pose, top-down (works regardless of bone local axes). */
+              void pose(Node n, int depth) {
+                  Quaternion rest = restRot.get(n), d = deltaByNode.get(n);
+                  if (rest == null) return;
+                  if (d != null) n.rotation.set(gs[depth]).conjugate().mul(d).mul(gs[depth]).mul(rest);
+                  else n.rotation.set(rest);
+                  gs[depth + 1].set(gs[depth]).mul(n.rotation);
+                  for (Node c : n.getChildren()) pose(c, depth + 1);
+              }
+
+              // ------------------------------------------------------------------ gameplay
+              void resetPlayer() { pos.set(0, 0.5f, -2f); vel.setZero(); st = St.AIR; yaw = 0; camYaw = 0; wall = null; sprint = false; }
+
+              boolean ov(float[] b) {
+                  return pos.x + R > b[0] && pos.x - R < b[3] && pos.z + R > b[2] && pos.z - R < b[5] && pos.y < b[4] - 0.001f && pos.y + H > b[1];
+              }
+              void moveX(float d) {
+                  if (d == 0) return; pos.x += d;
+                  for (float[] b : boxes) if (ov(b)) {
+                      if (b[4] - pos.y <= STEP && vel.y <= 0.5f) pos.y = b[4];
+                      else { if (d > 0) { pos.x = b[0] - R; hitSign = -1; } else { pos.x = b[3] + R; hitSign = 1; } hit = b; hitAxis = 0; }
+                  }
+              }
+              void moveZ(float d) {
+                  if (d == 0) return; pos.z += d;
+                  for (float[] b : boxes) if (ov(b)) {
+                      if (b[4] - pos.y <= STEP && vel.y <= 0.5f) pos.y = b[4];
+                      else { if (d > 0) { pos.z = b[2] - R; hitSign = -1; } else { pos.z = b[5] + R; hitSign = 1; } hit = b; hitAxis = 1; }
+                  }
+              }
+              void moveVertical(float dt) {
+                  boolean was = onGround; float oldY = pos.y;
+                  vel.y = Math.max(-30f, vel.y + GRAV * dt); pos.y += vel.y * dt; float fallV = vel.y; onGround = false;
+                  if (pos.y <= 0) { pos.y = 0; vel.y = 0; onGround = true; }
+                  for (float[] b : boxes) {
+                      if (pos.x + R > b[0] && pos.x - R < b[3] && pos.z + R > b[2] && pos.z - R < b[5]) {
+                          if (vel.y <= 0 && oldY >= b[4] - 0.03f && pos.y < b[4]) { pos.y = b[4]; vel.y = 0; onGround = true; }
+                          else if (vel.y > 0 && oldY + H <= b[1] + 0.03f && pos.y + H > b[1]) { pos.y = b[1] - H; vel.y = 0; }
+                      }
+                  }
+                  if (onGround && !was && fallV < -5f) landT = Math.min(0.3f, 0.1f + (-fallV) * 0.015f);
+              }
+
+              static float angDiff(float a, float b) { float d = (b - a) % 360f; if (d > 180) d -= 360; if (d < -180) d += 360; return d; }
+
+              void update(float dt) {
+                  t += dt; hit = null; climbCool -= dt;
+                  float cy = camYaw * MathUtils.degreesToRadians, fx = MathUtils.sin(cy), fz = MathUtils.cos(cy);
+                  float mag = Math.min(1f, (float) Math.sqrt(jx * jx + jy * jy));
+                  float dx = fx * jy - fz * jx, dz = fz * jy + fx * jx;   // world move direction (length = mag)
+
+                  if (st == St.GROUND || st == St.AIR) {
+                      float sp = mag < 0.05f ? 0 : (mag < 0.6f ? WALK * (mag / 0.6f) + 0.4f : (sprint ? SPRINT : RUN));
+                      float tx = mag > 0.05f ? dx / mag * sp : 0, tz = mag > 0.05f ? dz / mag * sp : 0;
+                      float acc = (onGround ? 32f : 9f) * dt;
+                      vel.x += MathUtils.clamp(tx - vel.x, -acc, acc); vel.z += MathUtils.clamp(tz - vel.z, -acc, acc);
+                      hSpeed = (float) Math.sqrt(vel.x * vel.x + vel.z * vel.z);
+                      if (hSpeed > 0.3f) { float ty = MathUtils.atan2(vel.x, vel.z) * MathUtils.radiansToDegrees; yaw += MathUtils.clamp(angDiff(yaw, ty), -900 * dt, 900 * dt); }
+                      coyote = onGround ? 0.12f : coyote - dt;
+                      if (jumpQ && coyote > 0) { vel.y = JUMP_V; coyote = 0; onGround = false; }
+                      moveX(vel.x * dt); moveZ(vel.z * dt); moveVertical(dt);
+                      st = onGround ? St.GROUND : St.AIR;
+                      // wall -> climb
+                      if (hit != null && mag > 0.3f && climbCool <= 0) {
+                          float nx = hitAxis == 0 ? hitSign : 0, nz = hitAxis == 1 ? hitSign : 0;
+                          boolean into = (-nx * dx - nz * dz) / mag > 0.5f;
+                          float rise = hit[4] - pos.y;
+                          if (into && rise > STEP && rise <= MAX_CLIMB && pos.y >= hit[1] - 0.1f) {
+                              wallTime += dt;
+                              if (climbHeld || wallTime > 0.25f) { st = St.CLIMB; wall = hit; wallAxis = hitAxis; wallSign = hitSign; vel.setZero(); hSpeed = 0; wallTime = 0; }
+                          } else wallTime = 0;
+                      } else wallTime = 0;
+                  } else if (st == St.CLIMB) {
+                      float[] b = wall; float nx = wallAxis == 0 ? wallSign : 0, nz = wallAxis == 1 ? wallSign : 0;
+                      yaw = MathUtils.atan2(-nx, -nz) * MathUtils.radiansToDegrees;
+                      if (wallAxis == 0) pos.x = wallSign > 0 ? b[3] + R + 0.02f : b[0] - R - 0.02f;
+                      else pos.z = wallSign > 0 ? b[5] + R + 0.02f : b[2] - R - 0.02f;
+                      float up = jy * CLIMB_SPEED, lat = jx * 1.5f * dt;
+                      pos.y += up * dt;
+                      float rxw = nz, rzw = -nx;   // character's right while facing the wall: (-fz, fx) with f = (-nx,-nz)
+                      if (wallAxis == 0) pos.z = MathUtils.clamp(pos.z + rzw * lat, b[2] + 0.15f, b[5] - 0.15f);
+                      else pos.x = MathUtils.clamp(pos.x + rxw * lat, b[0] + 0.15f, b[3] - 0.15f);
+                      climbPhase += dt * (Math.abs(up) + Math.abs(lat / Math.max(dt, 0.0001f))) * 3.5f;
+                      hSpeed = 0;
+                      if (jumpQ) { st = St.AIR; vel.set(nx * 4.5f, 5.2f, nz * 4.5f); climbCool = 0.5f; onGround = false; }
+                      else if (pos.y <= 0.02f && up < 0) { pos.y = 0; st = St.GROUND; onGround = true; climbCool = 0.5f; }
+                      else if (pos.y + 1.55f >= b[4]) {
+                          st = St.MANTLE; mantleT = 0; mx0 = pos.x; my0 = pos.y; mz0 = pos.z; my1 = b[4];
+                          float in = Math.min(0.6f, (wallAxis == 0 ? b[3] - b[0] : b[5] - b[2]) * 0.5f);
+                          mx1 = pos.x; mz1 = pos.z;
+                          if (wallAxis == 0) mx1 = wallSign > 0 ? b[3] - in : b[0] + in; else mz1 = wallSign > 0 ? b[5] - in : b[2] + in;
+                      }
+                  } else { // MANTLE
+                      mantleT += dt / 0.8f; float p = Math.min(1f, mantleT);
+                      pos.y = MathUtils.lerp(my0, my1, MathUtils.sin(Math.min(1f, p / 0.65f) * MathUtils.HALF_PI));
+                      float q = MathUtils.clamp((p - 0.4f) / 0.6f, 0, 1);
+                      pos.x = MathUtils.lerp(mx0, mx1, q); pos.z = MathUtils.lerp(mz0, mz1, q);
+                      if (p >= 1f) { st = St.GROUND; onGround = true; vel.setZero(); climbCool = 0.4f; }
+                  }
+                  jumpQ = false;
+                  if (pos.y < -20) resetPlayer();
+              }
+
+              // ------------------------------------------------------------------ procedural animation
+              void animate(float dt) {
+                  for (int i = 0; i < NP; i++) Tg[i] = 0;
+                  Tg[DROP] = 78; Tg[ELL] = Tg[ELR] = 12; Tg[KNL] = Tg[KNR] = 4;
+                  float sp01 = MathUtils.clamp(hSpeed / SPRINT, 0, 1);
+                  switch (st) {
+                      case GROUND: {
+                          if (hSpeed > 0.35f) {
+                              float stride = MathUtils.lerp(1.6f, 3.4f, sp01); phase += dt * MathUtils.PI2 * hSpeed / stride;
+                              float A = MathUtils.lerp(24, 55, sp01), K = MathUtils.lerp(30, 85, sp01), AA = MathUtils.lerp(18, 52, sp01);
+                              float s = MathUtils.sin(phase), c = MathUtils.cos(phase);
+                              Tg[THL] = s * A; Tg[THR] = -s * A; Tg[KNL] = 6 + K * Math.max(0, c); Tg[KNR] = 6 + K * Math.max(0, -c);
+                              Tg[ARL] = -s * AA; Tg[ARR] = s * AA; Tg[ELL] = Tg[ELR] = 12 + sp01 * 60;
+                              Tg[LEAN] = MathUtils.lerp(3, 20, sp01); Tg[TWIST] = s * MathUtils.lerp(4, 14, sp01);
+                              Tg[BOB] = 0.03f * (MathUtils.cos(2 * phase) - 1) * sp01 - 0.02f;
+                          } else { Tg[LEAN] = MathUtils.sin(t * 1.8f) * 1.2f; Tg[ARL] = Tg[ARR] = 2 + MathUtils.sin(t * 1.8f); }
+                          if (landT > 0) {
+                              float c = landT / 0.3f; landT -= dt;
+                              Tg[THL] += 28 * c; Tg[THR] += 28 * c; Tg[KNL] += 55 * c; Tg[KNR] += 55 * c; Tg[BOB] -= 0.28f * c; Tg[LEAN] += 12 * c;
+                          }
+                          break;
+                      }
+                      case AIR: {
+                          if (vel.y > 0.5f) { Tg[THL] = 42; Tg[THR] = -10; Tg[KNL] = 90; Tg[KNR] = 35; Tg[ARL] = 65; Tg[ARR] = 50; Tg[ELL] = Tg[ELR] = 45; Tg[LEAN] = 8; }
+                          else { Tg[THL] = 20; Tg[THR] = -12; Tg[KNL] = 30; Tg[KNR] = 20; Tg[ARL] = Tg[ARR] = 15; Tg[DROP] = 42; Tg[ELL] = Tg[ELR] = 22; Tg[LEAN] = 3; }
+                          break;
+                      }
+                      case CLIMB: {
+                          float s = MathUtils.sin(climbPhase);
+                          Tg[ARL] = 150 + 12 * s; Tg[ARR] = 150 - 12 * s; Tg[ELL] = 30 + 20 * Math.max(0, s); Tg[ELR] = 30 + 20 * Math.max(0, -s); Tg[DROP] = 62;
+                          Tg[THL] = 40 + 16 * s; Tg[THR] = 40 - 16 * s; Tg[KNL] = 85 + 10 * s; Tg[KNR] = 85 - 10 * s; Tg[LEAN] = 4; Tg[TWIST] = 4 * s;
+                          break;
+                      }
+                      default: { // MANTLE
+                          float p = Math.min(1f, mantleT), sn = MathUtils.sin(p * MathUtils.PI);
+                          Tg[ARL] = Tg[ARR] = MathUtils.lerp(150, 10, p); Tg[ELL] = Tg[ELR] = 25 + 60 * sn; Tg[DROP] = 55;
+                          Tg[THL] = MathUtils.lerp(70, 0, p); Tg[KNL] = MathUtils.lerp(105, 8, p); Tg[THR] = MathUtils.lerp(30, 0, p); Tg[KNR] = MathUtils.lerp(70, 8, p);
+                          Tg[LEAN] = 28 * sn;
+                      }
+                  }
+                  float k = 1f - (float) Math.exp(-14f * dt);
+                  for (int i = 0; i < NP; i++) P[i] += (Tg[i] - P[i]) * k;
+
+                  D("SKEL Pelvis", 0, -P[TWIST] * 0.6f, 0);
+                  float sl = P[LEAN] / 3f;
+                  D("SKEL Spine1", sl, P[TWIST] / 3f, 0); D("SKEL Spine3", sl, P[TWIST] / 3f, 0); D("SKEL Spine5", sl, P[TWIST] / 3f, 0);
+                  D("SKEL Head", -P[LEAN] * 0.7f, -P[TWIST] * 0.3f, 0);
+                  D("SKEL L Thigh", -P[THL], 0, 0); D("SKEL L Calf", P[KNL], 0, 0); D("SKEL L Foot", P[THL] - P[KNL], 0, 0);
+                  D("SKEL R Thigh", -P[THR], 0, 0); D("SKEL R Calf", P[KNR], 0, 0); D("SKEL R Foot", P[THR] - P[KNR], 0, 0);
+                  D("SKEL L UpperArm", -P[ARL], 0, -P[DROP]); D("SKEL L Forearm", -P[ELL], 0, 0); D("SKEL L Hand", -P[ELL] * 0.2f, 0, 0);
+                  D("SKEL R UpperArm", -P[ARR], 0, P[DROP]);  D("SKEL R Forearm", -P[ELR], 0, 0); D("SKEL R Hand", -P[ELR] * 0.2f, 0, 0);
+
+                  ModelInstance mi = player.modelInstance;
+                  mi.transform.setToTranslation(pos.x, pos.y + P[BOB], pos.z).rotate(Vector3.Y, yaw).scale(S, S, S);
+                  gs[0].idt();
+                  for (Node n : mi.nodes) pose(n, 0);
+                  mi.calculateTransforms();
+              }
+
+              void updateCam(float dt) {
+                  tmp.set(pos.x, pos.y + 1.4f, pos.z);
+                  camTarget.lerp(tmp, 1f - (float) Math.exp(-12f * dt));
+                  float cyr = camYaw * MathUtils.degreesToRadians, cp = camPitch * MathUtils.degreesToRadians;
+                  cam.position.set(camTarget.x - MathUtils.sin(cyr) * camDist * MathUtils.cos(cp), camTarget.y + MathUtils.sin(cp) * camDist,
+                          camTarget.z - MathUtils.cos(cyr) * camDist * MathUtils.cos(cp));
+                  if (cam.position.y < 0.3f) cam.position.y = 0.3f;
+                  cam.up.set(0, 1, 0); cam.lookAt(camTarget); cam.update();
+              }
+
+              // ------------------------------------------------------------------ render + HUD
+              @Override public void render() {
+                  float dt = Math.min(Gdx.graphics.getDeltaTime(), 0.05f);
+                  update(dt); animate(dt); updateCam(dt);
+                  ScreenUtils.clear(0.55f, 0.76f, 0.95f, 1f, true);
+                  sm.update(dt); sm.render();
+                  drawHud();
+              }
+
+              int btnAt(float x, float y) {
+                  for (int i = 0; i < 4; i++) { float dx = x - btn[i][0], dy = y - btn[i][1]; if (dx * dx + dy * dy <= btn[i][2] * btn[i][2] * 1.3f) return i; }
+                  return -1;
+              }
+
+              void drawHud() {
+                  Gdx.gl.glDisable(GL20.GL_DEPTH_TEST); Gdx.gl.glEnable(GL20.GL_BLEND); Gdx.gl.glBlendFunc(GL20.GL_SRC_ALPHA, GL20.GL_ONE_MINUS_SRC_ALPHA);
+                  float h = Gdx.graphics.getHeight();
+                  shape.begin(ShapeRenderer.ShapeType.Filled);
+                  if (joyPtr >= 0) {
+                      float mr = h * 0.12f; shape.setColor(1, 1, 1, 0.18f); shape.circle(joyCx, joyCy, mr, 32);
+                      shape.setColor(1, 1, 1, 0.45f); shape.circle(joyCx + jx * mr, joyCy + jy * mr, mr * 0.45f, 24);
+                  }
+                  for (int i = 0; i < 4; i++) {
+                      boolean on = btnPtr[i] >= 0 || (i == 2 && sprint);
+                      shape.setColor(on ? 1f : 0.1f, on ? 0.7f : 0.1f, 0.1f, on ? 0.6f : 0.4f); shape.circle(btn[i][0], btn[i][1], btn[i][2], 32);
+                  }
+                  shape.end();
+                  batch.begin();
+                  for (int i = 0; i < 4; i++) { layout.setText(font, btnLabel[i]); font.draw(batch, btnLabel[i], btn[i][0] - layout.width / 2, btn[i][1] + layout.height / 2); }
+                  font.draw(batch, st + "  spd " + String.format("%.1f", hSpeed) + "  h " + String.format("%.1f", pos.y) + "  fps " + Gdx.graphics.getFramesPerSecond() + "  " + status, 12, h - 10);
+                  font.draw(batch, "Left: move | Right: look | JUMP | hold CLIMB (or push into a wall) | SPRINT toggles", 12, 24);
+                  batch.end();
+                  Gdx.gl.glEnable(GL20.GL_DEPTH_TEST);
+              }
+
+              @Override public void resize(int w, int h) {
+                  cam.viewportWidth = w; cam.viewportHeight = h; cam.update();
+                  shape.getProjectionMatrix().setToOrtho2D(0, 0, w, h); shape.updateMatrices();
+                  batch.getProjectionMatrix().setToOrtho2D(0, 0, w, h);
+                  font.getData().setScale(Math.max(1f, h / 540f));
+                  float u = h;
+                  btn[0][0] = w - 0.2f * u; btn[0][1] = 0.22f * u; btn[0][2] = 0.11f * u;
+                  btn[1][0] = w - 0.45f * u; btn[1][1] = 0.14f * u; btn[1][2] = 0.085f * u;
+                  btn[2][0] = w - 0.12f * u; btn[2][1] = 0.52f * u; btn[2][2] = 0.085f * u;
+                  btn[3][0] = w - 0.07f * u; btn[3][1] = h - 0.07f * u; btn[3][2] = 0.05f * u;
+              }
+
+              @Override public void dispose() {
+                  sm.dispose(); asset.dispose(); envModel.dispose(); grass.dispose(); batch.dispose(); shape.dispose(); font.dispose();
+              }
+          }
+          G8_EOF
+          mkdir -p "$(dirname 'prep_glb.py')"
+          cat > 'prep_glb.py' <<'G9_EOF'
+          #!/usr/bin/env python3
+          """Usage: prep_glb.py in.glb out.glb
+          Shrinks a rigged GLB's skin to body bones (SKEL ...) so it fits mobile shader limits.
+          Vertices weighted to dropped bones are re-assigned to their nearest kept ancestor.
+          Pure standard library. Unskinned GLBs are copied unchanged."""
+          import struct, json, re, sys, shutil
+
+          src, dst = sys.argv[1], sys.argv[2]
+          f = open(src, 'rb').read()
+          clen, _ = struct.unpack('<II', f[12:20]); j = json.loads(f[20:20 + clen])
+          off = 20 + clen; blen, _ = struct.unpack('<II', f[off:off + 8]); bin_ = bytearray(f[off + 8:off + 8 + blen])
+          if not j.get('skins'):
+              shutil.copyfile(src, dst); print('no skin, copied'); sys.exit(0)
+
+          nodes = j['nodes']; parent = {}
+          for i, n in enumerate(nodes):
+              for c in n.get('children', []): parent[c] = i
+          sk = j['skins'][0]; joints = sk['joints']
+          name = lambda i: nodes[i].get('name', '')
+          def ok(n): return (n.startswith('SKEL ') or n.startswith('root')) and 'Finger' not in n and '_end' not in n
+          keep = [i for i in joints if ok(name(i))]
+          if len(keep) < 5:   # unknown rig: keep everything
+              shutil.copyfile(src, dst); print('unknown rig, copied'); sys.exit(0)
+          ks = set(keep); idx = {n: k for k, n in enumerate(keep)}
+          def nearest(i):
+              while i is not None and i not in ks: i = parent.get(i)
+              return keep[0] if i is None else i
+          o2n = [idx[nearest(n)] for n in joints]
+
+          fmt = {5121: ('B', 1), 5123: ('H', 2)}
+          for m in j['meshes']:
+              for p in m['primitives']:
+                  a = j['accessors'][p['attributes']['JOINTS_0']]; bv = j['bufferViews'][a['bufferView']]
+                  ch, sz = fmt[a['componentType']]
+                  stride = bv.get('byteStride') or 4 * sz; o = bv.get('byteOffset', 0) + a.get('byteOffset', 0)
+                  for v in range(a['count']):
+                      q = o + v * stride
+                      vals = struct.unpack_from('<4' + ch, bin_, q)
+                      struct.pack_into('<4' + ch, bin_, q, *[o2n[x] for x in vals])
+
+          a = j['accessors'][sk['inverseBindMatrices']]; bv = j['bufferViews'][a['bufferView']]
+          o = bv.get('byteOffset', 0) + a.get('byteOffset', 0)
+          new = b''.join(bytes(bin_[o + joints.index(n) * 64:o + joints.index(n) * 64 + 64]) for n in keep)
+          while len(bin_) % 4: bin_.append(0)
+          start = len(bin_); bin_ += new
+          j['bufferViews'].append({'buffer': 0, 'byteOffset': start, 'byteLength': len(new)})
+          j['accessors'].append({'bufferView': len(j['bufferViews']) - 1, 'componentType': 5126, 'count': len(keep), 'type': 'MAT4'})
+          sk['inverseBindMatrices'] = len(j['accessors']) - 1; sk['joints'] = keep
+          j['buffers'][0]['byteLength'] = len(bin_)
+          js = json.dumps(j, separators=(',', ':')).encode()
+          while len(js) % 4: js += b' '
+          out = struct.pack('<4sII', b'glTF', 2, 28 + len(js) + len(bin_)) + struct.pack('<II', len(js), 0x4E4F534A) + js + struct.pack('<II', len(bin_), 0x004E4942) + bytes(bin_)
+          open(dst, 'wb').write(out)
+          print('skin reduced: %d -> %d bones' % (len(joints), len(keep)))
+          G9_EOF
+          mkdir -p "$(dirname 'make_icon.py')"
+          cat > 'make_icon.py' <<'G10_EOF'
+          from PIL import Image, ImageDraw
+          import os
+          def icon(sz):
+              im=Image.new('RGB',(sz,sz)); d=ImageDraw.Draw(im)
+              for y in range(sz):
+                  t=y/sz
+                  d.line([(0,y),(sz,y)],fill=(int(250-60*t),int(150-90*t),int(60+20*t)))
+              cx,cy,r=sz*0.5,sz*0.58,sz*0.2
+              d.ellipse([cx-r,cy-r,cx+r,cy+r],fill=(255,230,150))
+              d.polygon([(0,sz*0.75),(sz*0.22,sz*0.55),(sz*0.38,sz*0.7),(sz*0.6,sz*0.5),(sz*0.8,sz*0.68),(sz,sz*0.6),(sz,sz),(0,sz)],fill=(40,22,18))
+              s=sz/100.0; k=(15,10,10)
+              d.ellipse([46*s,40*s,54*s,48*s],fill=k)
+              for a,b,w in [((50,48),(48,68),5),((49,52),(60,60),4),((49,52),(40,58),4),((48,68),(58,80),5),((48,68),(40,82),5)]:
+                  d.line([(a[0]*s,a[1]*s),(b[0]*s,b[1]*s)],fill=k,width=max(2,int(w*s)))
+              return im
+          custom = None
+          for c in ('icon.png','content/icon.png'):
+              if os.path.exists('../'+c): custom = Image.open('../'+c).convert('RGBA')
+          for n,s in {'mdpi':48,'hdpi':72,'xhdpi':96,'xxhdpi':144,'xxxhdpi':192}.items():
+              d='app/src/main/res/mipmap-'+n; os.makedirs(d,exist_ok=True)
+              (custom.resize((s,s)) if custom else icon(s)).save(d+'/ic_launcher.png')
+          print('icons written', 'custom' if custom else 'default')
+          G10_EOF
+          echo "local files written:"; find . -type f | sort
+          echo "== looking for game content in the repo =="
+          A=app/src/main/assets; mkdir -p "$A"
+          for z in $(find .. -path ../game -prune -o -iname '*.zip' -print); do echo "extract $z"; unzip -o -q "$z" -d "$A"; done
+          GLB=$(find .. "$A" -path ../game -prune -o -iname '*.glb' -print | head -n 1)
+          if [ -z "$GLB" ]; then echo "ERROR: no .glb model found. Upload your Morgan .glb file anywhere in the repo."; exit 1; fi
+          echo "model: $GLB"
+          python3 prep_glb.py "$GLB" "$A/player.glb"
+          for g in "$A"/*.glb; do [ "$(basename "$g")" = "player.glb" ] || rm -f "$g"; done
+          pip install -q --break-system-packages pillow 2>/dev/null || pip install -q pillow || true
+          python3 make_icon.py
+          ls -la "$A"
+          # ---- BUILD ----
+          echo "== installing gradle 8.5 =="
+          curl -fsSL https://services.gradle.org/distributions/gradle-8.5-bin.zip -o /tmp/gradle.zip
+          unzip -q /tmp/gradle.zip -d /opt
+          export PATH=/opt/gradle-8.5/bin:$PATH
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null 2>&1 || true
+          gradle :app:assembleDebug --stacktrace --no-daemon
+          } 2>&1 | tee -a ../build-log.txt
+
+      # ---------- FAILED (any step): give the log file ----------
+      - name: Upload error log
+        if: always() && steps.build.outcome != 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-error-log
+          path: build-log.txt
+          if-no-files-found: warn
+
+      # ---------- SUCCESS: give the APK ----------
+      - name: Rename APK
+        if: steps.build.outcome == 'success'
+        run: |
+          mkdir -p out
+          cp game/app/build/outputs/apk/debug/*.apk "out/${{ env.APK_NAME }}.apk"
+
+      - name: Upload APK
+        if: steps.build.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APK_NAME }}
+          path: out/${{ env.APK_NAME }}.apk
+
+      - name: Mark job failed if build failed
+        if: always() && steps.build.outcome != 'success'
+        run: exit 1
